@@ -648,7 +648,7 @@ def run_reactor(
             phase_h = str(st_h.get("phase") or "unknown") if sc_h == 200 else f"http_{sc_h}"
             is_paused_h = str(ov_h.get("is_paused") or "")
             is_dialog_h = str(ov_h.get("is_showing_dialog") or "")
-            if (not running_h) or (phase_h != "in_game") or (is_dialog_h == "1") or unpause_tried or (is_paused_h != "1" and silence >= heartbeat_sec * 1.5):
+            if (not running_h) or (phase_h != "in_game") or unpause_tried or (is_paused_h != "1" and silence >= heartbeat_sec * 1.5):
                 payload = {
                     "silence_s": round(silence, 1),
                     "eu5_running": running_h,
@@ -667,11 +667,15 @@ def run_reactor(
                     except Exception:
                         pass
                 return
-            if is_paused_h == "1" and is_dialog_h == "0":
+            if is_paused_h == "1" and not unpause_tried:
                 with hb_lock:
                     hb_state["unpause_tried"] = True
-                submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Heartbeat auto-unpause")
-                print(f"[HEARTBEAT] Silence {silence:.0f}s (unexpected pause) -> auto-unpaused", flush=True)
+                api("POST", "/api/v1/dialog/select", {"target": "message", "option": "accept"}, timeout=8.0)
+                time.sleep(0.4)
+                api("POST", "/api/v1/dialog/select", {"target": "event", "option": "first"}, timeout=8.0)
+                time.sleep(0.4)
+                submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Heartbeat auto-dismiss & unpause")
+                print(f"[HEARTBEAT] Silence {silence:.0f}s (paused, dialog={is_dialog_h}) -> auto-dismissed hidden dialogs & unpaused", flush=True)
 
     hb_thread = threading.Thread(target=heartbeat_loop, name="eu5-heartbeat", daemon=True)
     hb_thread.start()
