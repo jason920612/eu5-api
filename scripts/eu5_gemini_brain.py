@@ -351,7 +351,14 @@ def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
     gov_str = str(ov.get("gov_type") or "").strip().lower()
     is_tribe = gov_str in ("部落", "tribe")
     my_levy_sz = _parse_num(ov.get("my_army_levy_size"))
-    state_rules: dict[str, str] = {}
+    state_rules: dict[str, str] = {
+        "location_rank_upgrades": (
+            "Vanilla EU5 costs/prerequisites: town requires >=5,000 pop, 500 gold (365d), "
+            "market goods (glass 1, masonry 2, lumber 1); city requires town, >=30,000 pop, "
+            "2,000 gold (730d), goods (glass 2, masonry 4, lumber 2); megalopolis requires "
+            "city, >=400,000 pop, capital & market center."
+        ),
+    }
     if is_tribe:
         state_rules["tribe_to_monarchy"] = (
             "Requires government_type=tribe, at_war=no, legitimacy>80, stability>0, "
