@@ -60,7 +60,7 @@ SUPPORTED_ACTION_SCHEMAS = {
     "add_spy_network": {"target": "country tag", "value": "optional number (e.g. 10)"},
     "add_casus_belli": {"target": "country tag", "cb": "id from casus_belli"},
     "add_rival": {"target": "country tag"},
-    "create_relation": {"target": "country tag", "relation_type": "relation id (e.g. alliance, royal_marriage, military_access)"},
+    "create_relation": {"target": "country tag", "relation_type": "id from scripted_relations (e.g. alliance, guarantee, military_access, trade_access)"},
     "change_societal_value": {"value_type": "id from societal_values", "delta": "number in [-100, 100]"},
     "add_reform": {"reform_id": "id from government_reforms"},
     "grant_estate_privilege": {"privilege_id": "id from estate_privileges"},
@@ -168,6 +168,7 @@ def _load_dynamic_eu5_catalog(force_refresh: bool = False) -> dict[str, Any]:
         ("casus_belli", 40),
         ("government_reforms", 30),
         ("estate_privileges", 30),
+        ("scripted_relations", 40),
         ("formable_countries", 40),
     ):
         try:
@@ -290,7 +291,13 @@ def _validate_proposed_action(act: Any) -> dict[str, Any] | None:
     if t == "create_relation":
         tgt = _sanitize_ident(act.get("target")).upper()
         rel = _sanitize_ident(act.get("relation_type"))
-        return {"type": t, "target": tgt, "relation_type": rel} if (tgt and rel) else None
+        if not (tgt and rel):
+            return None
+        if _CATALOG_CACHE is not None:
+            valid_rels = {str(x.get("id")) for x in (_CATALOG_CACHE.get("scripted_relations") or []) if isinstance(x, dict) and x.get("id")}
+            if valid_rels and rel not in valid_rels:
+                return None
+        return {"type": t, "target": tgt, "relation_type": rel}
 
     if t == "change_societal_value":
         vt = _sanitize_ident(act.get("value_type"))

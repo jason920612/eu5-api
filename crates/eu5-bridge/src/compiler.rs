@@ -1138,7 +1138,10 @@ pub fn compile_action(
             let tgt = sanitize_ident(target).to_ascii_uppercase();
             let rt = sanitize_ident(relation_type);
             let body = format!(
-                "\tcreate_relation = {{ first = root second = c:{tgt} type = relation_type:{rt} }}\n\
+                "\tif = {{\n\
+\t\tlimit = {{ exists = c:{tgt} NOT = {{ this = c:{tgt} }} }}\n\
+\t\tcreate_relation = {{ first = this second = c:{tgt} type = relation_type:{rt} }}\n\
+\t}}\n\
 \tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"kind\\\":\\\"create_relation\\\",\\\"target\\\":\\\"{tgt}\\\",\\\"relation_type\\\":\\\"{rt}\\\",\\\"date\\\":\\\"[GetDateString]\\\"}}\""
             );
             run_script = Some(wrap_idempotent_poll(req_id, &body));

@@ -67,7 +67,7 @@ CORE_SYSTEMS = [
 ]
 CASH_DRAIN_SYSTEMS = ["subsidizebuildings", "buildings", "expandbuildings", "expandrgo", "rgo"]
 SAFE_SURPLUS_SYSTEMS = ["rgo", "buildings"]
-EXPANSION_SYSTEMS = ["cabinetactions", "colonies", "exploration", "armybuilder", "navybuilder", "replaceadmirals"]
+EXPANSION_SYSTEMS = ["colonies", "exploration", "armybuilder", "navybuilder", "replaceadmirals"]
 
 
 def api(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 20.0) -> tuple[int, dict[str, Any]]:
@@ -526,6 +526,7 @@ def execute_brain_action(
 
     if t == "peace_suggest_and_send":
         sc, _ = api("POST", "/api/v1/peace/suggest_and_send", {"send": True})
+        time.sleep(0.5)
         return f"peace:{sc}", ""
 
     if t == "change_societal_value":
