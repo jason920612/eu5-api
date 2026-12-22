@@ -287,7 +287,14 @@ def resolve_load_match(expected_tag: str, explicit_match: str) -> str:
         )
         for s in saves:
             name_l = s.name.lower()
-            if name_l.startswith("autosave_") or (tag_l and name_l.startswith(f"eu5_{tag_l}_")):
+            if name_l in ("eu5_api_load_slot.eu5", "eu5_api_snapshot.eu5"):
+                continue
+            if name_l.startswith("autosave_"):
+                return s.stem
+            if tag_l:
+                if name_l.startswith(f"eu5_{tag_l}_"):
+                    return s.stem
+            elif name_l.startswith("eu5_"):
                 return s.stem
     return ""
 
@@ -347,6 +354,7 @@ def recover_from_crash(
     api_base: str,
     args: argparse.Namespace,
     proc_holder: dict[str, subprocess.Popen[Any] | None],
+    expected_tag: str = "",
 ) -> tuple[bool, dict[str, Any]]:
     t0 = time.monotonic()
     stop_reactor(proc_holder)
@@ -392,10 +400,10 @@ def recover_from_crash(
         append_incident(incident)
         return False, incident
 
-    load_match = resolve_load_match(args.expected_tag, args.load_match)
+    load_match = resolve_load_match(expected_tag, args.load_match)
     in_game, resumed_date = attempt_resume_from_menu(
         api_base,
-        expected_tag=args.expected_tag,
+        expected_tag=expected_tag,
         load_match=load_match,
         max_attempts=10,
     )
@@ -440,17 +448,18 @@ def main() -> int:
     ap.add_argument("--brain-every-months", type=int, default=6)
     ap.add_argument("--save-every", type=int, default=10)
     ap.add_argument("--max-err-delta", type=int, default=250)
-    ap.add_argument("--expected-tag", default="ONO")
+    ap.add_argument("--expected-tag", default="", help="Optional country tag guard; empty = auto-latch onto active in-game tag")
     ap.add_argument("--load-match", default="")
     args = ap.parse_args()
 
     proc_holder: dict[str, subprocess.Popen[Any] | None] = {"server": None, "reactor": None}
     recent_recoveries: collections.deque[float] = collections.deque()
     menu_stuck_since: float | None = None
+    active_expected_tag = args.expected_tag.strip().upper()
 
     log(
         f"STARTED api={args.api_base} interval={args.check_interval}s "
-        f"expected_tag={args.expected_tag} load_match={args.load_match or 'auto'} "
+        f"expected_tag={active_expected_tag or 'auto'} load_match={args.load_match or 'auto'} "
         f"breaker={args.max_restarts}/{int(args.window_sec)}s manage_reactor={not args.no_manage_reactor}"
     )
 
@@ -471,7 +480,10 @@ def main() -> int:
                     menu_stuck_since = None
                     ov = st.get("overview") or {}
                     got_tag = str(ov.get("tag") or "").upper()
-                    want_tag = args.expected_tag.strip().upper()
+                    if not active_expected_tag and got_tag:
+                        active_expected_tag = got_tag
+                        log(f"Auto-latched expected_tag={active_expected_tag}")
+                    want_tag = active_expected_tag
                     if want_tag and got_tag and got_tag != want_tag:
                         log(f"SAFETY ABORT: active tag={got_tag} != expected_tag={want_tag}; refusing to run reactor!")
                         stop_reactor(proc_holder)
@@ -496,14 +508,14 @@ def main() -> int:
                     if menu_stuck_since is None:
                         menu_stuck_since = time.monotonic()
                     elif (time.monotonic() - menu_stuck_since) >= 45.0:
-                        load_match = resolve_load_match(args.expected_tag, args.load_match)
+                        load_match = resolve_load_match(active_expected_tag, args.load_match)
                         log(
                             f"EU5 stuck in frontend_or_loading >= 45s -> attempting auto-resume "
-                            f"(expected_tag={args.expected_tag}, match={load_match!r})"
+                            f"(expected_tag={active_expected_tag or 'auto'}, match={load_match!r})"
                         )
                         ok_r, rdate = attempt_resume_from_menu(
                             args.api_base,
-                            expected_tag=args.expected_tag,
+                            expected_tag=active_expected_tag,
                             load_match=load_match,
                             max_attempts=6,
                         )
@@ -541,7 +553,7 @@ def main() -> int:
                 continue
 
             recent_recoveries.append(now)
-            ok, _ = recover_from_crash(args.api_base, args, proc_holder)
+            ok, _ = recover_from_crash(args.api_base, args, proc_holder, expected_tag=active_expected_tag)
             if not ok:
                 log("Recovery attempt failed; waiting 15s before retry")
                 time.sleep(15.0)

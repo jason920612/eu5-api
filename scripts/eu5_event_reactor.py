@@ -509,7 +509,7 @@ def execute_brain_action(
             osc, new_ov = api("GET", "/api/v1/live/overview")
             if osc == 200:
                 new_gov = str(new_ov.get("gov_type") or "")
-                new_tag = str(new_ov.get("tag") or "ono").lower()
+                new_tag = str(new_ov.get("tag") or "eu5").lower()
                 if gov in ("部落", "Tribe", "tribe") and new_gov and new_gov not in ("部落", "Tribe", "tribe"):
                     milestone = f"eu5_{new_tag}_monarchy_{year}"
                     return f"FLIP_GOV:{gov}->{new_gov}", milestone
@@ -561,7 +561,7 @@ def execute_brain_action(
         fid = re.sub(r"[^A-Za-z0-9_]", "", str(act.get("formable") or "IRO_f"))
         if not fid:
             return None, ""
-        old_tag = str(ov.get("tag") or "ONO").upper()
+        old_tag = str(ov.get("tag") or "EU5").upper()
         eb = error_log_lines()
         form_script = f"if = {{ limit = {{ can_form = formable_country:{fid} }} form_country = formable_country:{fid} }}"
         res = submit_action("script", {"type": "run_effect", "script": form_script}, f"Model form_country {fid}")
@@ -886,7 +886,7 @@ def run_reactor(
         uncol = discover_uncolonized_provs(cached_locs, tried_provs, max_scan=12)
         road_cands: list[str] = []
         cap_tag = str(cached_ov.get("capital_tag") or "")
-        my_tag = str(cached_ov.get("tag") or "ONO").upper()
+        my_tag = str(cached_ov.get("tag") or "EU5").upper()
         if cap_tag:
             dsc, ldet = api("GET", f"/api/v1/live/location/{cap_tag}")
             if dsc == 200:
@@ -1198,7 +1198,7 @@ def run_reactor(
 
                         # Clean pause-around periodic checkpoint save
                         if save_every > 0 and year > 0 and year >= last_save_year + save_every:
-                            tag_s = str(cached_ov.get("tag") or p.get("tag") or "ono").lower()
+                            tag_s = str(cached_ov.get("tag") or p.get("tag") or "eu5").lower()
                             snap_name = f"eu5_{tag_s}_cp_{year}"
                             sres, s_err = pause_and_save(snap_name, f"Checkpoint {year}")
                             if sres.get("status") == "executed_acked":

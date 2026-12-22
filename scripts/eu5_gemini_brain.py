@@ -639,7 +639,7 @@ def decide_with_gemini_decision(
     key = load_openrouter_key()
     state = _compact_state(context)
     catalog = _load_dynamic_eu5_catalog()
-    my_tag = str(state.get("tag") or "ONO").upper()
+    my_tag = str(state.get("tag") or "EU5").upper()
     directive = state.get("directive") or {}
     focus = str(directive.get("focus") or "balanced")
     target_country = str(directive.get("target_country") or "").strip().upper()
