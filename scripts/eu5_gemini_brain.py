@@ -1,9 +1,11 @@
 """Google Gemini Decision 2 Strategic Engine for EU5 via OpenRouter Decisions API.
 
-Uses OpenRouter's dedicated Decisions API (`POST /api/v1/decisions`) with
-`google/gemini-decision-2` (~400ms latency, 0 output tokens, ~$0.00004/call,
-calibrated `choice`, `noul`, and `score` probability distributions).
+Pure model-driven architecture: ZERO hardcoded strategy thresholds or overrides.
+Every legal game action is exposed with rich factual context; any `choice` or `noul`
+toggle whose calibrated probability is >= DECISION_THRESHOLD (0.50) executes.
 
+Uses OpenRouter's dedicated Decisions API (`POST /api/v1/decisions`) with
+`google/gemini-decision-2` (~400-650ms latency, 0 output tokens, ~$0.00015/call).
 Emergency fallback to `google/gemini-4-hydrogen` via chat completions only if
 `/api/v1/decisions` fails transiently.
 
@@ -32,6 +34,8 @@ DEFAULT_MODEL = "google/gemini-decision-2"
 FALLBACK_CHAT_MODEL = "google/gemini-4-hydrogen"
 DECISIONS_URL = "https://openrouter.ai/api/v1/decisions"
 CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+DECISION_THRESHOLD = 0.50
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 LOCAL_KEY_POINTER = REPO_ROOT / "data" / "local_key_path.txt"
 DEFAULT_KEY_FILE = REPO_ROOT / "openrouter_key.txt"
@@ -88,16 +92,18 @@ def load_openrouter_key() -> str:
     )
 
 
-def _build_decision_questions(context: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Dynamically constructs strictly legal & affordable `choice` menus and maps keys -> ActionKind."""
-    phase = str(context.get("phase") or "DOMESTIC").upper()
+def _build_decision_questions(
+    context: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Expose every legal game action & toggle with factual context; zero hardcoded strategy rules."""
     directive = context.get("directive") or {}
-    focus = str(directive.get("focus") or "").lower()
-    aggressive = focus == "aggressive_state_building"
+    focus = str(directive.get("focus") or "balanced")
+    target_country = str(directive.get("target_country") or "").strip().upper()
     ov = context.get("overview") or {}
+    my_tag = str(ov.get("tag") or "ONO").upper()
     gold = _parse_num(ov.get("gold"))
     stab = _parse_num(ov.get("stab"))
-    diplomats = _parse_num(ov.get("diplomats"))
+    legitimacy = _parse_num(ov.get("legitimacy") or ov.get("coh"))
     our_pwr = _parse_num(ov.get("levy_power")) + _parse_num(ov.get("army_size"))
     army_size = _parse_num(ov.get("army_size"))
     wars = ov.get("active_wars") or []
@@ -105,154 +111,171 @@ def _build_decision_questions(context: dict[str, Any]) -> tuple[dict[str, Any], 
     cap_tag = str(ov.get("capital_tag") or "").strip()
     cap_rank = str(ov.get("capital_rank") or "").strip()
     gov_type = str(ov.get("gov_type") or "").strip()
-    legitimacy = _parse_num(ov.get("legitimacy") or ov.get("coh"))
-    cabinet_actions = [str(c.get("action") or "") for c in (ov.get("cabinet") or [])]
-    has_strengthen = any(("强化政府" in a) or ("Strengthen" in a) for a in cabinet_actions)
-    has_stab = any(("稳定" in a) or ("Stabilize" in a) for a in cabinet_actions)
+    is_tribe = gov_type in ("部落", "Tribe", "tribe")
     sb_state = context.get("state_building") or {}
+    in_confederation = bool(sb_state.get("in_confederation"))
     aristo_pushes = int(sb_state.get("aristo_pushes") or 0)
     centr_pushes = int(sb_state.get("centr_pushes") or 0)
-    in_confederation = bool(sb_state.get("in_confederation"))
-    is_tribe = gov_type in ("部落", "Tribe", "tribe")
+    est_gold = sum(
+        _parse_num(e.get("gold"))
+        for e in (ov.get("estates") or [])
+        if str(e.get("name") or "") not in ("王室", "Crown")
+    )
     uncol_provs = list(context.get("uncolonized_neighbor_provinces") or [])
     road_cands = list(context.get("owned_road_candidates") or [])
     nbrs = list(context.get("neighbor_countries") or [])
 
-    colonize_min_gold = 80.0 if aggressive else 110.0
-    road_min_gold = 180.0 if aggressive else 240.0
-    war_min_gold = 80.0 if aggressive else 200.0
-    war_ratio = 1.05 if aggressive else 1.25
-
     primary_criteria: dict[str, str] = {
-        "hold_and_save": "Take no manual primary action; let EU5 accumulate treasury/stability/cohesion (preferred when gold < 80g and cabinet is already on target).",
+        "hold": "Take no manual primary action this cycle; let EU5 native systems run.",
+        "stabilize_cabinet": f"Assign a cabinet slot to stabilize_country (current stability={stab:.1f}).",
+        "strengthen_government": f"Assign a cabinet slot to strengthen_government (+0.10/mo legitimacy/tribal_cohesion; current={legitimacy:.1f}).",
     }
-    primary_map: dict[str, dict[str, Any]] = {}
-    if not has_stab:
-        primary_criteria["stabilize_cabinet"] = f"Assign cabinet to stabilize_country (current stability={stab:.0f}; preferred when stability < 55 and no slot is stabilizing)."
-        primary_map["stabilize_cabinet"] = {"type": "assign_cabinet", "action_id": "stabilize_country"}
-    if is_tribe and legitimacy < 82.0 and not has_strengthen:
-        primary_criteria["strengthen_government"] = (
-            f"Assign cabinet to strengthen_government (+0.10/mo tribal_cohesion/legitimacy; current={legitimacy:.1f}; "
-            "HIGHEST PRIORITY when Tribe and legitimacy < 82 so tribal_to_monarchy can unlock)."
-        )
-        primary_map["strengthen_government"] = {"type": "assign_cabinet", "action_id": "strengthen_government"}
-    if is_tribe and aggressive and aristo_pushes < 6:
+    primary_map: dict[str, dict[str, Any]] = {
+        "stabilize_cabinet": {"type": "assign_cabinet", "action_id": "stabilize_country"},
+        "strengthen_government": {"type": "assign_cabinet", "action_id": "strengthen_government"},
+    }
+
+    if cap_tag:
+        primary_criteria["develop_capital"] = f"Assign a cabinet slot to develop_province on capital {cap_tag} (boosts dev/tax/growth)."
+        primary_map["develop_capital"] = {"type": "assign_cabinet", "action_id": "develop_province", "target_location": cap_tag}
+
+    if is_tribe:
         primary_criteria["push_aristocracy"] = (
-            f"Push societal value aristocracy_vs_plutocracy by -5 toward -25 (pushes_done={aristo_pushes}/6; unlocks tribal_to_monarchy)."
+            f"Shift societal value aristocracy_vs_plutocracy by -10 toward < -25 "
+            f"(needed for tribal_to_monarchy; pushes_so_far={aristo_pushes})."
         )
         primary_map["push_aristocracy"] = {
             "type": "change_societal_value",
             "value_type": "aristocracy_vs_plutocracy",
-            "delta": -5.0,
+            "delta": -10.0,
         }
-    if is_tribe and aggressive and centr_pushes < 6:
         primary_criteria["push_centralization"] = (
-            f"Push societal value centralization_vs_decentralization by -5 toward < 0 (pushes_done={centr_pushes}/6; unlocks tribal_to_monarchy)."
+            f"Shift societal value centralization_vs_decentralization by -10 toward < 0 "
+            f"(needed for tribal_to_monarchy; pushes_so_far={centr_pushes})."
         )
         primary_map["push_centralization"] = {
             "type": "change_societal_value",
             "value_type": "centralization_vs_decentralization",
-            "delta": -5.0,
+            "delta": -10.0,
         }
+        primary_criteria["reform_to_monarchy"] = (
+            f"Execute guarded tribal_to_monarchy reform if all vanilla requirements pass "
+            f"(current gov={gov_type}, legitimacy={legitimacy:.1f}, stability={stab:.1f})."
+        )
+        primary_map["reform_to_monarchy"] = {"type": "reform_to_monarchy"}
+
+    if my_tag != "IRO":
+        primary_criteria["form_iroquois"] = (
+            "Execute guarded form_country = IRO_f (Iroquois Confederacy Kingdom) if can_form passes "
+            "(requires >=80% of the 5 core Haudenosaunee provinces)."
+        )
+        primary_map["form_iroquois"] = {"type": "form_iroquois"}
+
+    if cap_tag and cap_rank in ("乡村", "Rural Settlement"):
+        primary_criteria[f"upgrade_town:{cap_tag}"] = (
+            f"Upgrade capital {cap_tag} from Rural Settlement to Town (typical cost ~400g; current gold={gold:.2f})."
+        )
+        primary_map[f"upgrade_town:{cap_tag}"] = {"type": "upgrade_location_rank", "location": cap_tag, "rank": "town"}
+    elif cap_tag and cap_rank in ("城镇", "Town"):
+        primary_criteria[f"upgrade_city:{cap_tag}"] = (
+            f"Upgrade capital {cap_tag} from Town to City (typical cost ~1000g; current gold={gold:.2f})."
+        )
+        primary_map[f"upgrade_city:{cap_tag}"] = {"type": "upgrade_location_rank", "location": cap_tag, "rank": "city"}
+
     if cap_tag:
-        primary_criteria["develop_capital"] = f"Assign cabinet to develop_province on capital {cap_tag} (raises development, tax base, and growth)."
-        primary_map["develop_capital"] = {"type": "assign_cabinet", "action_id": "develop_province", "target_location": cap_tag}
-
-    if phase != "DOMESTIC" and not charters and gold >= colonize_min_gold:
-        for pd in uncol_provs[:4]:
-            k = f"colonize:{pd}"
-            primary_criteria[k] = f"Launch colonial charter in uncolonized neighbor province {pd} to expand territory."
-            primary_map[k] = {"type": "create_colonial_charter", "province_definition": pd}
-
-    if cap_tag and cap_rank in ("乡村", "Rural Settlement") and gold >= 420.0:
-        k = f"upgrade_town:{cap_tag}"
-        primary_criteria[k] = f"Upgrade capital {cap_tag} from Rural Settlement to Town (costs ~400g, boosts tax/market/buildings)."
-        primary_map[k] = {"type": "upgrade_location_rank", "location": cap_tag, "rank": "town"}
-    elif cap_tag and cap_rank in ("城镇", "Town") and gold >= 1000.0:
-        k = f"upgrade_city:{cap_tag}"
-        primary_criteria[k] = f"Upgrade capital {cap_tag} from Town to City (high long-term economic & control boost)."
-        primary_map[k] = {"type": "upgrade_location_rank", "location": cap_tag, "rank": "city"}
-
-    if cap_tag and gold >= road_min_gold:
         for nt in road_cands[:3]:
             k = f"build_road:{cap_tag}->{nt}"
-            primary_criteria[k] = f"Construct gravel road between capital {cap_tag} and owned neighbor {nt} (boosts proximity/control)."
+            primary_criteria[k] = f"Construct gravel road between {cap_tag} and owned neighbor {nt} (typical cost ~145g; current gold={gold:.2f})."
             primary_map[k] = {"type": "construct_road", "from": cap_tag, "to": nt, "road_type": "gravel_road"}
 
-    if phase != "DOMESTIC" and not wars and gold >= war_min_gold:
+    if not charters:
+        for pd in uncol_provs[:4]:
+            k = f"colonize:{pd}"
+            primary_criteria[k] = f"Launch colonial charter in uncolonized neighbor province {pd} (current gold={gold:.2f})."
+            primary_map[k] = {"type": "create_colonial_charter", "province_definition": pd}
+
+    if est_gold > 0.0:
+        primary_criteria["take_estate_loan"] = (
+            f"Borrow 80g estate loan at 5% interest for 60 months (current gold={gold:.2f}, total estate gold={est_gold:.1f})."
+        )
+        primary_map["take_estate_loan"] = {"type": "take_estate_loan", "amount": 80.0, "interest": 0.05, "months": 60}
+
+    if not wars:
         for c in nbrs[:4]:
             tag = str(c.get("tag") or "").upper()
-            if is_tribe and in_confederation and tag in ("GYO", "ONY"):
+            if not tag:
                 continue
             their_pwr = _parse_num(c.get("levy_power")) + _parse_num(c.get("army_size"))
-            if tag and their_pwr > 0.0 and our_pwr >= their_pwr * war_ratio:
-                k = f"declare_war:{tag}"
-                primary_criteria[k] = f"Declare conquest war on weaker neighbor {tag} with cb_beaver_wars (our_pwr={our_pwr:.3f} vs their_pwr={their_pwr:.3f})."
-                primary_map[k] = {"type": "declare_war", "target": tag, "cb": "cb_beaver_wars"}
+            confed_note = " (NOTE: Tribe in Haudenosaunee confederation cannot declare war on fellow members)" if (is_tribe and in_confederation) else ""
+            k = f"declare_war:{tag}"
+            primary_criteria[k] = (
+                f"Declare conquest war on {tag} using cb_beaver_wars "
+                f"(our_pwr={our_pwr:.3f} vs their_pwr={their_pwr:.3f}, gold={gold:.2f}){confed_note}."
+            )
+            primary_map[k] = {"type": "declare_war", "target": tag, "cb": "cb_beaver_wars"}
 
     secondary_criteria: dict[str, str] = {
-        "none": "No secondary diplomatic or military action needed right now.",
+        "none": "No secondary diplomatic or military support action needed right now.",
     }
     secondary_map: dict[str, dict[str, Any]] = {}
     if wars and army_size == 0.0:
-        secondary_criteria["raise_levies"] = "Immediately raise all army levies to defend or fight the active war."
+        secondary_criteria["raise_levies"] = "Raise all army levies for the active war."
         secondary_map["raise_levies"] = {"type": "raise_all_levies", "unit_type": "army"}
     if wars:
-        secondary_criteria["peace_suggest"] = "Suggest and send a peace treaty to close out the active war."
+        secondary_criteria["peace_suggest"] = "Suggest and send a peace treaty for the active war."
         secondary_map["peace_suggest"] = {"type": "peace_suggest_and_send"}
-    if diplomats >= 2.0:
-        for c in nbrs[:3]:
-            tag = str(c.get("tag") or "").upper()
-            if tag:
-                sk = f"spy:{tag}"
-                secondary_criteria[sk] = f"Build +10 spy network on neighbor {tag} to prepare casus belli."
-                secondary_map[sk] = {"type": "add_spy_network", "target": tag, "value": 10.0}
     for c in nbrs[:3]:
         tag = str(c.get("tag") or "").upper()
-        if tag:
-            ck = f"cb:{tag}"
-            secondary_criteria[ck] = f"Fabricate cb_beaver_wars casus belli against neighbor {tag}."
-            secondary_map[ck] = {"type": "add_casus_belli", "target": tag, "cb": "cb_beaver_wars"}
+        if not tag:
+            continue
+        secondary_criteria[f"spy:{tag}"] = f"Build +10 spy network on neighbor {tag}."
+        secondary_map[f"spy:{tag}"] = {"type": "add_spy_network", "target": tag, "value": 10.0}
+        secondary_criteria[f"cb:{tag}"] = f"Fabricate cb_beaver_wars casus belli against neighbor {tag}."
+        secondary_map[f"cb:{tag}"] = {"type": "add_casus_belli", "target": tag, "cb": "cb_beaver_wars"}
     for c in nbrs[:2]:
         tag = str(c.get("tag") or "").upper()
-        if tag:
-            rk = f"rival:{tag}"
-            secondary_criteria[rk] = f"Declare neighbor {tag} as rival (power projection/prestige)."
-            secondary_map[rk] = {"type": "add_rival", "target": tag}
+        if not tag:
+            continue
+        secondary_criteria[f"rival:{tag}"] = f"Declare neighbor {tag} as rival."
+        secondary_map[f"rival:{tag}"] = {"type": "add_rival", "target": tag}
 
+    target_clause = f" Preferred conquest target from user directive: {target_country}." if target_country else ""
     questions: dict[str, Any] = {
         "primary_action": {
             "type": "choice",
             "instructions": (
-                f"You are commanding ONO in EU5 (phase={phase}, focus={focus or 'balanced'}). "
-                + (
-                    "AGGRESSIVE STATE-BUILDING MODE: "
-                    "(1) When Tribe and legitimacy/tribal_cohesion < 82, prioritize strengthen_government + keeping stability > 15 so tribal_to_monarchy fires (confederation blocks attacking GYO/ONY until Monarchy reform!). "
-                    "(2) Accumulate treasury (hold_and_save) when gold < 80g instead of spamming redundant actions. "
-                    "(3) Once Monarchy (out of confederation), aggressively colonize, build roads, and conquer GYO/ONY to form IRO_f."
-                    if aggressive
-                    else "Follow strict two-stage grand strategy: in DOMESTIC secure stability>=50, estate loyalty>=50%, "
-                    "positive income, levies>=0.05; in EXPAND urbanize, build roads, chain colonial charters, "
-                    "and defeat weaker neighbors. Pick the single highest-value legal primary action."
-                )
+                f"You are commanding {my_tag} in EU5 with full autonomy (user focus={focus}).{target_clause} "
+                "Evaluate the full factual state (treasury, income, estate cash, stability, legitimacy, government type, "
+                "confederation membership, cabinet, and neighbor strength). Choose the single best legal primary action. "
+                "Any option or toggle you score >= 50% probability will be executed directly."
             ),
             "criteria": primary_criteria,
         },
         "secondary_action": {
             "type": "choice",
-            "instructions": "Pick the best optional secondary diplomatic/military support action (or 'none').",
+            "instructions": "Choose the single best optional secondary diplomatic/military action (or 'none'). Executed iff probability >= 50%.",
             "criteria": secondary_criteria,
         },
-        "ready_to_expand": {
+        "save_treasury": {
             "type": "noul",
-            "instructions": "Is ONO domestically stable and fiscally self-sustaining enough (stability >= 50, estate satisfaction >= 50%, positive income, levies > 0.05) to unlock territorial expansion?",
+            "instructions": (
+                "Should automated building/RGO/subsidy spending be paused right now to accumulate treasury gold "
+                "for roads, urbanization, colonization, or war? (True if probability >= 50%.)"
+            ),
+        },
+        "enable_expansion_automation": {
+            "type": "noul",
+            "instructions": (
+                "Should EU5 native expansion automation (colonies, exploration, army/navy builder, cabinet actions) "
+                "be enabled right now? (True if probability >= 50%.)"
+            ),
         },
         "crisis_level": {
             "type": "score",
-            "instructions": "Assess current national crisis severity for ONO.",
+            "instructions": "Assess current national crisis severity.",
             "criteria": [
                 "0: Calm growth",
-                "1: Minor dip (watch)",
+                "1: Minor dip",
                 "2: Active war or low stability",
                 "3: Severe emergency",
             ],
@@ -266,6 +289,7 @@ def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
     estates = [
         {
             "name": e.get("name"),
+            "gold": e.get("gold"),
             "sat": e.get("satisfaction"),
             "tgt": e.get("target_satisfaction"),
             "pwr": e.get("power"),
@@ -274,7 +298,8 @@ def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
     ]
     return {
         "trigger_event": context.get("trigger_event"),
-        "phase": context.get("phase"),
+        "directive": context.get("directive") or {},
+        "tag": ov.get("tag"),
         "date": ov.get("date"),
         "gold": ov.get("gold"),
         "income": ov.get("income"),
@@ -301,11 +326,17 @@ def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
         "uncolonized_neighbor_provinces": context.get("uncolonized_neighbor_provinces") or [],
         "owned_road_candidates": context.get("owned_road_candidates") or [],
         "neighbor_countries": context.get("neighbor_countries") or [],
-        "recent_actions": (context.get("recent_actions") or [])[-8:],
+        "recent_actions": (context.get("recent_actions") or [])[-10:],
     }
 
 
-def _call_decisions_api(key: str, model: str, state: dict[str, Any], questions: dict[str, Any], timeout: float) -> tuple[dict[str, Any], int]:
+def _call_decisions_api(
+    key: str,
+    model: str,
+    state: dict[str, Any],
+    questions: dict[str, Any],
+    timeout: float,
+) -> tuple[dict[str, Any], int]:
     body = {
         "model": model,
         "state": json.dumps(state, ensure_ascii=False),
@@ -328,9 +359,14 @@ def _call_decisions_api(key: str, model: str, state: dict[str, Any], questions: 
     return data, int((time.time() - t0) * 1000)
 
 
-def _call_chat_fallback(key: str, state: dict[str, Any], primary_map: dict[str, dict[str, Any]], timeout: float) -> tuple[dict[str, Any], int]:
+def _call_chat_fallback(
+    key: str,
+    state: dict[str, Any],
+    primary_map: dict[str, dict[str, Any]],
+    timeout: float,
+) -> tuple[dict[str, Any], int]:
     prompt = (
-        "Pick the single best key from allowed_keys (or 'hold_and_save') for ONO in EU5. "
+        "Pick the single best key from allowed_keys (or 'hold') for EU5. "
         'Return JSON: {"choice":"<key>","reasoning":"<1 sentence zh-TW>"}.'
     )
     body = {
@@ -340,7 +376,13 @@ def _call_chat_fallback(key: str, state: dict[str, Any], primary_map: dict[str, 
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": prompt},
-            {"role": "user", "content": json.dumps({"state": state, "allowed_keys": list(primary_map.keys()) + ["hold_and_save"]}, ensure_ascii=False)},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {"state": state, "allowed_keys": list(primary_map.keys()) + ["hold"]},
+                    ensure_ascii=False,
+                ),
+            },
         ],
     }
     req = urllib.request.Request(
@@ -360,7 +402,11 @@ def _call_chat_fallback(key: str, state: dict[str, Any], primary_map: dict[str, 
     latency_ms = int((time.time() - t0) * 1000)
     txt = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or "{}"
     parsed = json.loads(txt.strip().strip("`"))
-    return {"model": data.get("model", FALLBACK_CHAT_MODEL), "parsed": parsed, "usage": data.get("usage") or {}}, latency_ms
+    return {
+        "model": data.get("model", FALLBACK_CHAT_MODEL),
+        "parsed": parsed,
+        "usage": data.get("usage") or {},
+    }, latency_ms
 
 
 def decide_with_gemini_decision(
@@ -377,58 +423,69 @@ def decide_with_gemini_decision(
         ans = res.get("answers") or {}
         pa = ans.get("primary_action") or {}
         sa = ans.get("secondary_action") or {}
-        re_exp = ans.get("ready_to_expand") or {}
+        st = ans.get("save_treasury") or {}
+        ea = ans.get("enable_expansion_automation") or {}
         cr = ans.get("crisis_level") or {}
 
-        p_choice = str(pa.get("choice") or "hold_and_save")
+        p_choice = str(pa.get("choice") or "hold")
         p_conf = float(pa.get("confidence") or 0.0)
         s_choice = str(sa.get("choice") or "none")
         s_conf = float(sa.get("confidence") or 0.0)
-        expand_prob = float(re_exp.get("noul") or 0.0)
+        save_treasury_prob = float(st.get("noul") or 0.0)
+        expand_auto_prob = float(ea.get("noul") or 0.0)
         crisis_score = float(cr.get("score") or 0.0)
         cost = float((res.get("usage") or {}).get("cost") or 0.0)
 
         actions: list[dict[str, Any]] = []
-        if p_choice != "hold_and_save" and p_conf >= 0.35 and p_choice in primary_map:
+        if p_choice != "hold" and p_conf >= DECISION_THRESHOLD and p_choice in primary_map:
             actions.append(primary_map[p_choice])
-        if s_choice != "none" and s_conf >= 0.45 and s_choice in secondary_map:
+        if s_choice != "none" and s_conf >= DECISION_THRESHOLD and s_choice in secondary_map:
             actions.append(secondary_map[s_choice])
+
+        toggles = {
+            "save_treasury": save_treasury_prob >= DECISION_THRESHOLD,
+            "enable_expansion_automation": expand_auto_prob >= DECISION_THRESHOLD,
+        }
 
         reasoning = (
             f"主決策={p_choice}({p_conf*100:.0f}%) | 輔決策={s_choice}({s_conf*100:.0f}%) "
-            f"| 擴張就緒度={expand_prob*100:.0f}% | 危機分={crisis_score:.2f}"
+            f"| 存錢開關={save_treasury_prob*100:.0f}% | 擴張自動化={expand_auto_prob*100:.0f}% "
+            f"| 危機分={crisis_score:.2f}"
         )
         rec = {
             "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
             "date": state.get("date"),
             "event": context.get("trigger_event"),
-            "phase": context.get("phase"),
             "model": str(res.get("model") or model),
             "latency_ms": latency_ms,
             "cost": cost,
+            "threshold": DECISION_THRESHOLD,
             "primary_choice": p_choice,
             "primary_conf": round(p_conf, 4),
             "secondary_choice": s_choice,
             "secondary_conf": round(s_conf, 4),
-            "ready_to_expand_prob": round(expand_prob, 4),
+            "save_treasury_prob": round(save_treasury_prob, 4),
+            "expand_auto_prob": round(expand_auto_prob, 4),
             "crisis_score": round(crisis_score, 4),
+            "toggles": toggles,
             "reasoning": reasoning,
             "actions": actions,
         }
     except Exception as dec_err:
         fb, latency_ms = _call_chat_fallback(key, state, primary_map, timeout=20.0)
-        ch = str((fb.get("parsed") or {}).get("choice") or "hold_and_save")
+        ch = str((fb.get("parsed") or {}).get("choice") or "hold")
         rs = str((fb.get("parsed") or {}).get("reasoning") or f"Decisions API fallback: {dec_err}")
         actions = [primary_map[ch]] if ch in primary_map else []
         rec = {
             "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
             "date": state.get("date"),
             "event": context.get("trigger_event"),
-            "phase": context.get("phase"),
             "model": str(fb.get("model") or FALLBACK_CHAT_MODEL),
             "latency_ms": latency_ms,
             "cost": float((fb.get("usage") or {}).get("cost") or 0.0),
+            "threshold": DECISION_THRESHOLD,
             "primary_choice": ch,
+            "toggles": {},
             "reasoning": f"[fallback] {rs}",
             "actions": actions,
         }
@@ -439,7 +496,6 @@ def decide_with_gemini_decision(
     return rec
 
 
-# Alias for seamless compatibility with eu5_event_reactor.py
 decide_with_gemini = decide_with_gemini_decision
 
 
@@ -451,8 +507,10 @@ def _smoke_test(model: str) -> int:
     locs = (brief.get("top_locations") or {}).get("locations") or []
     ctx = {
         "trigger_event": "smoke_test",
-        "phase": "DOMESTIC",
+        "directive": {"focus": "aggressive_state_building", "target_country": "GYO"},
+        "state_building": {"aristo_pushes": 0, "centr_pushes": 0, "in_confederation": False},
         "overview": {
+            "tag": ov.get("tag"),
             "date": ov.get("date"),
             "gold": ov.get("gold"),
             "income": ov.get("income"),
@@ -466,6 +524,8 @@ def _smoke_test(model: str) -> int:
             "diplomats": ov.get("diplomats"),
             "capital_tag": ov.get("capital_tag"),
             "capital_rank": ov.get("capital_rank"),
+            "gov_type": ov.get("gov_type"),
+            "legitimacy": ov.get("legitimacy"),
             "research_name": ov.get("research_name"),
             "cabinet": ov.get("cabinet"),
             "estates": ov.get("estates"),
@@ -473,7 +533,13 @@ def _smoke_test(model: str) -> int:
             "active_wars": strat.get("wars") or [],
         },
         "owned_locations": [
-            {"tag": l.get("tag"), "pop": l.get("pop"), "dev": l.get("dev"), "control": l.get("control"), "raw_material": l.get("raw_material")}
+            {
+                "tag": l.get("tag"),
+                "pop": l.get("pop"),
+                "dev": l.get("dev"),
+                "control": l.get("control"),
+                "raw_material": l.get("raw_material"),
+            }
             for l in locs
         ],
         "uncolonized_neighbor_provinces": ["wyoming_province"],
