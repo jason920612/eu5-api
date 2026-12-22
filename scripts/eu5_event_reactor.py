@@ -189,10 +189,14 @@ def submit_action(domain: str, kind: dict[str, Any], intent: str) -> dict[str, A
 
 def pause_and_save(snap_name: str, reason: str) -> tuple[dict[str, Any], int]:
     eb = error_log_lines()
-    submit_action("time", {"type": "control_time", "pause": True}, f"Pause before save: {reason}")
-    time.sleep(0.5)
-    sres = submit_action("script", {"type": "save_snapshot", "name": snap_name}, reason)
-    time.sleep(0.8)
+    submit_action("script", {"type": "set_auto_event", "enabled": False}, f"Suspend auto-resume for save: {reason}")
+    try:
+        submit_action("time", {"type": "control_time", "pause": True}, f"Pause before save: {reason}")
+        time.sleep(0.5)
+        sres = submit_action("script", {"type": "save_snapshot", "name": snap_name}, reason)
+        time.sleep(0.8)
+    finally:
+        submit_action("script", {"type": "set_auto_event", "enabled": True}, "Restore auto-resume after save")
     return sres, error_log_lines() - eb
 
 
@@ -368,6 +372,9 @@ def build_brain_context(
             "capital_rank": ov.get("capital_rank"),
             "gov_type": ov.get("gov_type"),
             "legitimacy": ov.get("legitimacy"),
+            "societal_values": ov.get("societal_values") or {},
+            "can_reform_monarchy": ov.get("can_reform_monarchy"),
+            "can_form_iro": ov.get("can_form_iro"),
             "research_name": ov.get("research_name"),
             "cabinet": ov.get("cabinet") or [],
             "estates": ov.get("estates") or [],
@@ -980,7 +987,10 @@ def run_reactor(
 
                     if directive.get("pause"):
                         with hb_lock:
+                            was_paused = hb_state["paused_by_directive"]
                             hb_state["paused_by_directive"] = True
+                        if not was_paused:
+                            submit_action("script", {"type": "set_auto_event", "enabled": False}, "Disable auto-resume during directive pause")
                         submit_action("time", {"type": "control_time", "pause": True}, "Pause per directive")
                         print(f"[DIRECTIVE] Paused at {date}", flush=True)
                         if mode == "watch":
@@ -989,7 +999,10 @@ def run_reactor(
                             break
                         continue
                     with hb_lock:
+                        was_paused = hb_state["paused_by_directive"]
                         hb_state["paused_by_directive"] = False
+                    if was_paused:
+                        submit_action("script", {"type": "set_auto_event", "enabled": True}, "Re-enable auto-resume")
 
                     # All engine events route directly to Gemini Decision 2 (>= 50% rule)
                     if ev_name in (

@@ -31,6 +31,26 @@ types Eu5ApiDispatchTypes
 			}
 		}
 
+		widget = {
+			name = "eu5_api_auto_resume_slot"
+			size = { 0 0 }
+			alwaystransparent = yes
+			visible = yes
+
+			state = {
+				name = eu5_api_auto_resume_watch
+				trigger_when = "[And(And(GetGlobalVariable('eu5_api_auto_event').IsSet, Not(Or(GetGlobalVariable('eu5_api_want_pause').IsSet, GetGlobalVariable('eu5_api_want_save').IsSet))), And(IsGamePaused, Not(IsShowingDialog)))]"
+				duration = 0.35
+				on_finish = "[OnPause]"
+				next = eu5_api_auto_resume_cooldown
+			}
+
+			state = {
+				name = eu5_api_auto_resume_cooldown
+				duration = 0.65
+			}
+		}
+
 		# Speed control (1..5 integer value)
 		state = {
 			name = eu5_api_do_speed

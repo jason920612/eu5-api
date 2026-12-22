@@ -527,8 +527,30 @@ fn build_live_query_script(req_id: &str, query_type: &str, target: Option<&str>,
 \t\tcheck_range_bounds = no\n\
 \t\tdebug_log = \"@@EU5API_ROW:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"item\\\":{{\\\"kind\\\":\\\"character\\\",\\\"name\\\":\\\"[THIS.GetCharacter.GetNameWithNoTooltip]\\\",\\\"age\\\":\\\"[THIS.GetCharacter.GetAgeInYears]\\\",\\\"adm\\\":\\\"[THIS.GetCharacter.GetAbility('adm')]\\\",\\\"dip\\\":\\\"[THIS.GetCharacter.GetAbility('dip')]\\\",\\\"mil\\\":\\\"[THIS.GetCharacter.GetAbility('mil')]\\\"}}}}\"\n\
 \t}}\n\
+\tset_local_variable = {{ name = sv_cent value = societal_value:centralization_vs_decentralization }}\n\
+\tset_local_variable = {{ name = sv_aris value = societal_value:aristocracy_vs_plutocracy }}\n\
+\tset_local_variable = {{ name = sv_trad value = societal_value:traditionalist_vs_innovative }}\n\
+\tset_local_variable = {{ name = sv_spir value = societal_value:spiritualist_vs_humanist }}\n\
+\tset_local_variable = {{ name = sv_serf value = societal_value:serfdom_vs_free_subjects }}\n\
+\tset_local_variable = {{ name = sv_merc value = societal_value:mercantilism_vs_free_trade }}\n\
+\tset_local_variable = {{ name = sv_bell value = societal_value:belligerent_vs_conciliatory }}\n\
+\tset_local_variable = {{ name = sv_qual value = societal_value:quality_vs_quantity }}\n\
+\tset_local_variable = {{ name = eu5_can_monarchy value = 0 }}\n\
+\tif = {{\n\
+\t\tlimit = {{ government_type = government_type:tribe at_war = no has_any_active_disaster = no is_during_bankruptcy = no societal_value:aristocracy_vs_plutocracy < -25 societal_value:centralization_vs_decentralization < 0 government_power > 80 stability > 0 NOT = {{ exists = union }} }}\n\
+\t\tset_local_variable = {{ name = eu5_can_monarchy value = 1 }}\n\
+\t}}\n\
+\tset_local_variable = {{ name = eu5_can_iro value = 0 }}\n\
+\tif = {{\n\
+\t\tlimit = {{ can_form = formable_country:IRO_f }}\n\
+\t\tset_local_variable = {{ name = eu5_can_iro value = 1 }}\n\
+\t}}\n\
 \tdebug_log = \"@@EU5API_ROW:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"item\\\":{{\\\"kind\\\":\\\"overview_meta\\\",\\\"est_income\\\":\\\"[GetPlayer.GetEstimatedMonthlyIncome]\\\",\\\"est_trade_tax\\\":\\\"[GetPlayer.GetEstimatedMonthlyIncomeTradeAndTax]\\\",\\\"est_balance_trade\\\":\\\"[GetPlayer.GetEstimatedMonthlyIncomeAccountedForTradeBalance]\\\",\\\"research_active\\\":\\\"[GetPlayer.GetCurrentResearch.IsActive]\\\",\\\"research_name\\\":\\\"[GetPlayer.GetCurrentResearch.GetAdvance.GetNameWithNoTooltip]\\\",\\\"research_progress\\\":\\\"[GetPlayer.GetCurrentResearch.GetProgress]\\\",\\\"research_stored_progress\\\":\\\"[GetPlayer.GetCurrentResearch.GetStoredProgress]\\\",\\\"research_eta\\\":\\\"[GetPlayer.GetCurrentResearch.GetETA]\\\",\\\"sailors\\\":\\\"[GetPlayer.GetCurrencyValue('sailors')]\\\",\\\"max_sailors\\\":\\\"[GetPlayer.GetMaxSailorValue]\\\"}}}}\"\n\
 \tdebug_log = \"@@EU5API_ROW:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"item\\\":{{\\\"kind\\\":\\\"overview_meta\\\",\\\"capital_tag\\\":\\\"[GetPlayer.GetCapital.GetTag]\\\",\\\"capital_key\\\":\\\"[GetPlayer.GetCapital.GetKey]\\\",\\\"capital_name\\\":\\\"[GetPlayer.GetCapital.GetNameWithNoTooltip]\\\",\\\"capital_rank\\\":\\\"[GetPlayer.GetCapital.GetRank.GetNameWithNoTooltip]\\\",\\\"capital_dev\\\":\\\"[GetPlayer.GetCapital.GetDevelopment]\\\",\\\"capital_control\\\":\\\"[GetPlayer.GetCapital.GetControl]\\\",\\\"capital_ma\\\":\\\"[GetPlayer.GetCapital.GetMarketAccess]\\\",\\\"capital_tax_base\\\":\\\"[GetPlayer.GetCapital.GetTotalTaxBase]\\\",\\\"capital_raw\\\":\\\"[GetPlayer.GetCapital.GetRawMaterial.GetKey]\\\"}}}}\"\n\
+\tdebug_log = \"@@EU5API_ROW:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"item\\\":{{\\\"kind\\\":\\\"overview_meta\\\",\\\"societal_values\\\":{{\\\"centralization_vs_decentralization\\\":\\\"[SCOPE.GetLocalVariable('sv_cent').GetValue]\\\",\\\"aristocracy_vs_plutocracy\\\":\\\"[SCOPE.GetLocalVariable('sv_aris').GetValue]\\\",\\\"traditionalist_vs_innovative\\\":\\\"[SCOPE.GetLocalVariable('sv_trad').GetValue]\\\",\\\"spiritualist_vs_humanist\\\":\\\"[SCOPE.GetLocalVariable('sv_spir').GetValue]\\\",\\\"serfdom_vs_free_subjects\\\":\\\"[SCOPE.GetLocalVariable('sv_serf').GetValue]\\\",\\\"mercantilism_vs_free_trade\\\":\\\"[SCOPE.GetLocalVariable('sv_merc').GetValue]\\\",\\\"belligerent_vs_conciliatory\\\":\\\"[SCOPE.GetLocalVariable('sv_bell').GetValue]\\\",\\\"quality_vs_quantity\\\":\\\"[SCOPE.GetLocalVariable('sv_qual').GetValue]\\\"}},\\\"can_reform_monarchy\\\":\\\"[SCOPE.GetLocalVariable('eu5_can_monarchy').GetValue]\\\",\\\"can_form_iro\\\":\\\"[SCOPE.GetLocalVariable('eu5_can_iro').GetValue]\\\"}}}}\"\n\
+\tif = {{\n\
+\t\tlimit = {{ always = no has_local_variable = sv_cent has_local_variable = sv_aris has_local_variable = sv_trad has_local_variable = sv_spir has_local_variable = sv_serf has_local_variable = sv_merc has_local_variable = sv_bell has_local_variable = sv_qual has_local_variable = eu5_can_monarchy has_local_variable = eu5_can_iro }}\n\
+\t}}\n\
 \tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"query\\\":\\\"overview\\\",\\\"tag\\\":\\\"[GetPlayer.GetTag]\\\",\\\"name\\\":\\\"[GetPlayer.GetNameWithNoTooltip]\\\",\\\"date\\\":\\\"[GetDateString]\\\",\\\"year\\\":[GetCurrentYear],\\\"is_paused\\\":\\\"[IsGamePaused]\\\",\\\"is_paused_by_game\\\":\\\"[IsGamePausedByGame]\\\",\\\"is_paused_by_player\\\":\\\"[IsGamePausedByPlayer]\\\",\\\"is_showing_dialog\\\":\\\"[IsShowingDialog]\\\",\\\"speed\\\":\\\"[GetCurrentGameSpeed]\\\",\\\"gp_rank\\\":\\\"[GetPlayer.GetGreatPowerRank]\\\",\\\"gov_type\\\":\\\"[GetPlayer.GetGovernment.GetGovernmentType.GetNameWithNoTooltip]\\\",\\\"ruler\\\":\\\"[GetPlayer.GetGovernment.GetFullRulerName]\\\",\\\"owned_locations\\\":\\\"[GetPlayer.GetOwnedLocationCount]\\\",\\\"gold\\\":\\\"[GetPlayer.GetCurrencyValue('gold')]\\\",\\\"tribal_cohesion\\\":\\\"[GetPlayer.GetCurrencyValue('tribal_cohesion')]\\\",\\\"diplomats\\\":\\\"[GetPlayer.GetDiplomacy.GetNumOfDiplomats]\\\",\\\"max_diplomats\\\":\\\"[GetPlayer.GetDiplomacy.GetMaxNumOfDiplomats]\\\",\\\"income\\\":\\\"[GetPlayer.GetIncomeValue]\\\",\\\"pop\\\":\\\"[GetPlayer.GetTotalPopulationNoLink]\\\",\\\"stability\\\":\\\"[GetPlayer.GetCurrencyValue('stability')]\\\",\\\"prestige\\\":\\\"[GetPlayer.GetCurrencyValue('prestige')]\\\",\\\"legitimacy\\\":\\\"[GetPlayer.GetCurrencyValue('legitimacy')]\\\",\\\"inflation\\\":\\\"[GetPlayer.GetCurrencyValue('inflation')]\\\",\\\"war_exhaustion\\\":\\\"[GetPlayer.GetCurrencyValue('war_exhaustion')]\\\",\\\"manpower\\\":\\\"[GetPlayer.GetCurrencyValue('manpower')]\\\",\\\"max_manpower\\\":\\\"[GetPlayer.GetMaxManpowerValue]\\\",\\\"army_size\\\":\\\"[GetPlayer.GetArmySize]\\\",\\\"navy_size\\\":\\\"[GetPlayer.GetNavySizeValue]\\\",\\\"levy_power\\\":\\\"[GetPlayer.GetArmyLevyPowerValue]\\\" }}\""
             )
         }
@@ -1693,6 +1715,31 @@ mod tests {
         let rm_dom_s = rm_dom.run_script_content.unwrap();
         assert!(rm_dom_s.contains("marry_character = scope:eu5_api_royal_self"), "{rm_dom_s}");
         assert!(!rm_dom_s.contains("save_scope_as"), "{rm_dom_s}");
+
+        let ov_q = compile_action(
+            "reg_ov_sv",
+            &ActionRequest {
+                domain: ActionDomain::Script,
+                kind: ActionKind::LiveQuery {
+                    query_type: "overview".into(),
+                    target: None,
+                    limit: None,
+                },
+                intent: "ov".into(),
+                formula_refs: vec![],
+                expected_delta: None,
+                visualize: None,
+                dry_run: true,
+            },
+            false,
+            &kb,
+            false,
+        );
+        let ov_s = ov_q.run_script_content.unwrap();
+        assert!(ov_s.contains("societal_value:aristocracy_vs_plutocracy"), "{ov_s}");
+        assert!(ov_s.contains("SCOPE.GetLocalVariable('sv_aris').GetValue"), "{ov_s}");
+        assert!(ov_s.contains("eu5_can_monarchy"), "{ov_s}");
+        assert!(!ov_s.contains("save_scope_as"), "{ov_s}");
 
         // Raw run_effect with save_scope_as must emit safety warning
         let bad = compile_action(
