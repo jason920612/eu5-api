@@ -672,31 +672,32 @@ def run_reactor(
     hb_state: dict[str, Any] = {
         "last_evt_ts": time.monotonic(),
         "paused_by_directive": False,
+        "in_cycle": False,
         "stop": False,
         "stall_payload": None,
         "resp": None,
-        "unpause_tried": False,
+        "unpause_attempts": 0,
+        "non_ingame_streak": 0,
     }
 
     def heartbeat_loop() -> None:
         while True:
-            time.sleep(5.0)
+            time.sleep(3.0)
             with hb_lock:
                 if hb_state["stop"]:
                     return
-                if hb_state["paused_by_directive"]:
+                if hb_state["paused_by_directive"] or hb_state["in_cycle"]:
                     continue
                 silence = time.monotonic() - hb_state["last_evt_ts"]
                 if silence < heartbeat_sec:
                     continue
-                unpause_tried = bool(hb_state["unpause_tried"])
-            sc_h, st_h = api("GET", "/api/v1/game/status", timeout=10.0)
+            sc_h, st_h = api("GET", "/api/v1/game/status", timeout=12.0)
             ov_h = (st_h.get("overview") or {}) if sc_h == 200 else {}
             running_h = bool(st_h.get("eu5_running", False)) if sc_h == 200 else False
             phase_h = str(st_h.get("phase") or "unknown") if sc_h == 200 else f"http_{sc_h}"
             is_paused_h = str(ov_h.get("is_paused") or "")
             is_dialog_h = str(ov_h.get("is_showing_dialog") or "")
-            if (not running_h) or (phase_h != "in_game") or unpause_tried or (is_paused_h != "1" and silence >= heartbeat_sec * 1.5):
+            if not running_h:
                 payload = {
                     "silence_s": round(silence, 1),
                     "eu5_running": running_h,
@@ -715,15 +716,88 @@ def run_reactor(
                     except Exception:
                         pass
                 return
-            if is_paused_h == "1" and not unpause_tried:
+            if phase_h != "in_game":
                 with hb_lock:
-                    hb_state["unpause_tried"] = True
-                api("POST", "/api/v1/dialog/select", {"target": "message", "option": "accept"}, timeout=8.0)
-                time.sleep(0.4)
-                api("POST", "/api/v1/dialog/select", {"target": "event", "option": "first"}, timeout=8.0)
-                time.sleep(0.4)
-                submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Heartbeat auto-dismiss & unpause")
-                print(f"[HEARTBEAT] Silence {silence:.0f}s (paused, dialog={is_dialog_h}) -> auto-dismissed hidden dialogs & unpaused", flush=True)
+                    hb_state["non_ingame_streak"] += 1
+                    streak = hb_state["non_ingame_streak"]
+                if streak < 3:
+                    print(f"[HEARTBEAT] Transient phase={phase_h} (streak {streak}/3), retrying", flush=True)
+                    continue
+                payload = {
+                    "silence_s": round(silence, 1),
+                    "eu5_running": running_h,
+                    "phase": phase_h,
+                    "is_paused": is_paused_h,
+                    "is_showing_dialog": is_dialog_h,
+                    "date": ov_h.get("date"),
+                    "err": error_log_lines(),
+                }
+                with hb_lock:
+                    hb_state["stall_payload"] = payload
+                    r = hb_state["resp"]
+                if r is not None:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+                return
+            with hb_lock:
+                hb_state["non_ingame_streak"] = 0
+                if hb_state["in_cycle"] or hb_state["paused_by_directive"]:
+                    continue
+                attempts = hb_state["unpause_attempts"]
+            if is_paused_h == "1":
+                if attempts < 5:
+                    with hb_lock:
+                        hb_state["unpause_attempts"] += 1
+                        attempts = hb_state["unpause_attempts"]
+                    api("POST", "/api/v1/dialog/select", {"target": "message", "option": "accept"}, timeout=8.0)
+                    time.sleep(0.4)
+                    api("POST", "/api/v1/dialog/select", {"target": "event", "option": "first"}, timeout=8.0)
+                    time.sleep(0.4)
+                    submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Heartbeat auto-dismiss & unpause")
+                    print(
+                        f"[HEARTBEAT] Silence {silence:.0f}s (paused, dialog={is_dialog_h}, attempt={attempts}/5) -> auto-dismissed hidden dialogs & unpaused",
+                        flush=True,
+                    )
+                    continue
+                payload = {
+                    "silence_s": round(silence, 1),
+                    "eu5_running": running_h,
+                    "phase": phase_h,
+                    "is_paused": is_paused_h,
+                    "is_showing_dialog": is_dialog_h,
+                    "date": ov_h.get("date"),
+                    "err": error_log_lines(),
+                }
+                with hb_lock:
+                    hb_state["stall_payload"] = payload
+                    r = hb_state["resp"]
+                if r is not None:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+                return
+            if silence >= max(heartbeat_sec * 4, 45.0):
+                payload = {
+                    "silence_s": round(silence, 1),
+                    "eu5_running": running_h,
+                    "phase": phase_h,
+                    "is_paused": is_paused_h,
+                    "is_showing_dialog": is_dialog_h,
+                    "date": ov_h.get("date"),
+                    "err": error_log_lines(),
+                }
+                with hb_lock:
+                    hb_state["stall_payload"] = payload
+                    r = hb_state["resp"]
+                if r is not None:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+                return
 
     hb_thread = threading.Thread(target=heartbeat_loop, name="eu5-heartbeat", daemon=True)
     hb_thread.start()
@@ -845,219 +919,226 @@ def run_reactor(
 
                 with hb_lock:
                     hb_state["last_evt_ts"] = time.monotonic()
-                    hb_state["unpause_tried"] = False
+                    hb_state["unpause_attempts"] = 0
+                    hb_state["non_ingame_streak"] = 0
+                    hb_state["in_cycle"] = True
 
-                ev_name = str(bus_ev.get("event") or "")
-                p = bus_ev.get("payload") or {}
-                date = str(p.get("date") or "")
-                year = int(p.get("year") or 0) if str(p.get("year") or "").isdigit() else 0
-                if year == 0:
-                    m = re.search(r"(\d+)\s*年", date)
-                    if m:
-                        year = int(m.group(1))
-                if last_save_year == 0 and year > 0:
-                    last_save_year = year
+                try:
+                    ev_name = str(bus_ev.get("event") or "")
+                    p = bus_ev.get("payload") or {}
+                    date = str(p.get("date") or "")
+                    year = int(p.get("year") or 0) if str(p.get("year") or "").isdigit() else 0
+                    if year == 0:
+                        m = re.search(r"(\d+)\s*年", date)
+                        if m:
+                            year = int(m.group(1))
+                    if last_save_year == 0 and year > 0:
+                        last_save_year = year
 
-                err_now = error_log_lines()
-                err_delta = err_now - last_err
-                last_err = err_now
-                acts: list[str] = []
+                    err_now = error_log_lines()
+                    err_delta = err_now - last_err
+                    last_err = err_now
+                    acts: list[str] = []
 
-                if err_delta > max_err_delta:
-                    submit_action("time", {"type": "control_time", "pause": True}, "Safety pause on error.log spike")
-                    wake_reason = "ERROR_SPIKE"
-                    wake_payload = {"event": ev_name, "date": date, "err_delta": err_delta, "err_now": err_now}
-                    print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
-                    break
+                    if err_delta > max_err_delta:
+                        submit_action("time", {"type": "control_time", "pause": True}, "Safety pause on error.log spike")
+                        wake_reason = "ERROR_SPIKE"
+                        wake_payload = {"event": ev_name, "date": date, "err_delta": err_delta, "err_now": err_now}
+                        print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
+                        break
 
-                directive = load_directive()
-                if directive.get("stop"):
-                    wake_reason = "DIRECTIVE_STOP"
-                    wake_payload = {"date": date}
-                    print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
-                    break
-
-                dirty = False
-                if directive.get("custom_actions"):
-                    for ca in directive["custom_actions"]:
-                        if isinstance(ca, dict) and ca.get("domain") and ca.get("kind"):
-                            cres = submit_action(str(ca["domain"]), ca["kind"], str(ca.get("intent", "Directive custom")))
-                            acts.append(f"custom:{ca['kind'].get('type')}={cres.get('status')}")
-                    directive["custom_actions"] = []
-                    dirty = True
-
-                save_now = str(directive.get("save_now") or "").strip()
-                if save_now:
-                    if not save_now.startswith("eu5_ono_"):
-                        save_now = f"eu5_ono_{save_now}"
-                    sres, s_err = pause_and_save(save_now, f"Directive save {save_now}")
-                    acts.append(f"save:{save_now}(+{s_err}e)")
-                    if s_err <= 30:
-                        last_err = error_log_lines()
-                    submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Resume after directive save")
-                    directive["save_now"] = ""
-                    dirty = True
-
-                if dirty:
-                    save_directive(directive)
-
-                if directive.get("pause"):
-                    with hb_lock:
-                        hb_state["paused_by_directive"] = True
-                    submit_action("time", {"type": "control_time", "pause": True}, "Pause per directive")
-                    print(f"[DIRECTIVE] Paused at {date}", flush=True)
-                    if mode == "watch":
-                        wake_reason = "DIRECTIVE_PAUSE"
+                    directive = load_directive()
+                    if directive.get("stop"):
+                        wake_reason = "DIRECTIVE_STOP"
                         wake_payload = {"date": date}
+                        print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
                         break
-                    continue
-                with hb_lock:
-                    hb_state["paused_by_directive"] = False
 
-                # All engine events route directly to Gemini Decision 2 (>= 50% rule)
-                if ev_name in (
-                    "war_declared",
-                    "civil_war_start",
-                    "civil_war_won",
-                    "ruler_death",
-                    "location_owner_changed",
-                    "charter_finished",
-                    "parliament_started",
-                    "parliament_passed",
-                ):
-                    if ev_name != "parliament_passed":
-                        b_acts, milestone = consult_brain(ev_name, directive, year)
-                        acts.extend(b_acts)
-                        if milestone:
-                            _, s_err = pause_and_save(milestone, f"Milestone {milestone}")
-                            if s_err <= 30:
-                                last_err = error_log_lines()
-                            last_checkpoint_save = f"{milestone}.eu5"
-                            acts.append(f"save:{milestone}(+{s_err}e)")
-                            print(f"[MILESTONE] {milestone} saved (+{s_err}e)!", flush=True)
-                            submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Resume Speed 5 after milestone")
-                    print(f"[EVT | {ev_name} | {date}] err={err_now}(+{err_delta}) acts={acts}", flush=True)
-                    append_event_log({"event": ev_name, "date": date, "payload": p, "acts": acts, "err_delta": err_delta})
-                    if mode == "watch" and ev_name in ("war_declared", "civil_war_start", "civil_war_won", "ruler_death", "location_owner_changed", "charter_finished"):
-                        wake_reason = ev_name.upper()
-                        wake_payload = {"date": date, "payload": p, "acts": acts}
-                        break
-                    continue
+                    dirty = False
+                    if directive.get("custom_actions"):
+                        for ca in directive["custom_actions"]:
+                            if isinstance(ca, dict) and ca.get("domain") and ca.get("kind"):
+                                cres = submit_action(str(ca["domain"]), ca["kind"], str(ca.get("intent", "Directive custom")))
+                                acts.append(f"custom:{ca['kind'].get('type')}={cres.get('status')}")
+                        directive["custom_actions"] = []
+                        dirty = True
 
-                if ev_name == "monthly_pulse":
-                    monthly_count += 1
-                    inline_empty = parse_num(p.get("gold")) == 0.0 and parse_num(p.get("locs")) == 0.0
-                    need_refresh = (
-                        monthly_count == 1
-                        or (inline_empty and monthly_count % 3 == 0)
-                        or (monthly_count % 12 == 0)
-                    )
-                    if need_refresh or not cached_ov:
-                        refresh_overview_bundle(need_strat=True)
+                    save_now = str(directive.get("save_now") or "").strip()
+                    if save_now:
+                        if not save_now.startswith("eu5_ono_"):
+                            save_now = f"eu5_ono_{save_now}"
+                        sres, s_err = pause_and_save(save_now, f"Directive save {save_now}")
+                        acts.append(f"save:{save_now}(+{s_err}e)")
+                        if s_err <= 30:
+                            last_err = error_log_lines()
+                        submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Resume after directive save")
+                        directive["save_now"] = ""
+                        dirty = True
 
-                    if inline_empty and cached_ov:
-                        gold = parse_num(cached_ov.get("gold"))
-                        inc = parse_num(cached_ov.get("income"))
-                        stab = parse_num(cached_ov.get("stability"))
-                        levy = parse_num(cached_ov.get("levy_power"))
-                        coh = cached_ov.get("tribal_cohesion", "?")
-                        locs_cnt = cached_ov.get("owned_locations", "?")
-                        pop = cached_ov.get("pop", "?")
-                        res_act = cached_ov.get("research_active", "?")
-                        gov_lbl = cached_ov.get("gov_type", "?")
-                    else:
-                        gold = parse_num(p.get("gold"))
-                        inc = parse_num(p.get("inc"))
-                        stab = parse_num(p.get("stab"))
-                        levy = parse_num(p.get("levy"))
-                        coh = p.get("coh", "?")
-                        locs_cnt = p.get("locs", "?")
-                        pop = p.get("pop", "?")
-                        res_act = p.get("res", "?")
-                        gov_lbl = cached_ov.get("gov_type", "?")
+                    if dirty:
+                        save_directive(directive)
 
-                    avg_sat, avg_tgt, _ = compute_estate_health(cached_ov)
+                    if directive.get("pause"):
+                        with hb_lock:
+                            hb_state["paused_by_directive"] = True
+                        submit_action("time", {"type": "control_time", "pause": True}, "Pause per directive")
+                        print(f"[DIRECTIVE] Paused at {date}", flush=True)
+                        if mode == "watch":
+                            wake_reason = "DIRECTIVE_PAUSE"
+                            wake_payload = {"date": date}
+                            break
+                        continue
+                    with hb_lock:
+                        hb_state["paused_by_directive"] = False
 
-                    # Pure model strategic decision on cycle 1 and every brain_every_months
-                    if monthly_count == 1 or (brain_every_months > 0 and monthly_count % brain_every_months == 0):
-                        b_acts, milestone = consult_brain(f"periodic_{monthly_count}m", directive, year)
-                        acts.extend(b_acts)
-                        if milestone:
-                            _, s_err = pause_and_save(milestone, f"Milestone {milestone}")
-                            if s_err <= 30:
-                                last_err = error_log_lines()
-                            last_checkpoint_save = f"{milestone}.eu5"
-                            acts.append(f"save:{milestone}(+{s_err}e)")
-                            print(f"[MILESTONE] {milestone} saved (+{s_err}e)!", flush=True)
-                            submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Resume Speed 5 after milestone")
+                    # All engine events route directly to Gemini Decision 2 (>= 50% rule)
+                    if ev_name in (
+                        "war_declared",
+                        "civil_war_start",
+                        "civil_war_won",
+                        "ruler_death",
+                        "location_owner_changed",
+                        "charter_finished",
+                        "parliament_started",
+                        "parliament_passed",
+                    ):
+                        if ev_name != "parliament_passed":
+                            b_acts, milestone = consult_brain(ev_name, directive, year)
+                            acts.extend(b_acts)
+                            if milestone:
+                                _, s_err = pause_and_save(milestone, f"Milestone {milestone}")
+                                if s_err <= 30:
+                                    last_err = error_log_lines()
+                                last_checkpoint_save = f"{milestone}.eu5"
+                                acts.append(f"save:{milestone}(+{s_err}e)")
+                                print(f"[MILESTONE] {milestone} saved (+{s_err}e)!", flush=True)
+                                submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Resume Speed 5 after milestone")
+                        print(f"[EVT | {ev_name} | {date}] err={err_now}(+{err_delta}) acts={acts}", flush=True)
+                        append_event_log({"event": ev_name, "date": date, "payload": p, "acts": acts, "err_delta": err_delta})
+                        if mode == "watch" and ev_name in ("war_declared", "civil_war_start", "civil_war_won", "ruler_death", "location_owner_changed", "charter_finished"):
+                            wake_reason = ev_name.upper()
+                            wake_payload = {"date": date, "payload": p, "acts": acts}
+                            break
+                        continue
 
-                    # Clean pause-around periodic checkpoint save
-                    if save_every > 0 and year > 0 and year >= last_save_year + save_every:
-                        tag_s = str(cached_ov.get("tag") or p.get("tag") or "ono").lower()
-                        snap_name = f"eu5_{tag_s}_cp_{year}"
-                        sres, s_err = pause_and_save(snap_name, f"Checkpoint {year}")
-                        if sres.get("status") == "executed_acked":
-                            last_save_year = year
-                            last_checkpoint_save = f"{snap_name}.eu5"
-                            acts.append(f"save:{snap_name}(+{s_err}e)")
-                            if s_err <= 30:
-                                last_err = error_log_lines()
+                    if ev_name == "monthly_pulse":
+                        monthly_count += 1
+                        inline_empty = parse_num(p.get("gold")) == 0.0 and parse_num(p.get("locs")) == 0.0
+                        need_refresh = (
+                            monthly_count == 1
+                            or (inline_empty and monthly_count % 3 == 0)
+                            or (monthly_count % 12 == 0)
+                        )
+                        if need_refresh or not cached_ov:
+                            refresh_overview_bundle(need_strat=True)
+
+                        if inline_empty and cached_ov:
+                            gold = parse_num(cached_ov.get("gold"))
+                            inc = parse_num(cached_ov.get("income"))
+                            stab = parse_num(cached_ov.get("stability"))
+                            levy = parse_num(cached_ov.get("levy_power"))
+                            coh = cached_ov.get("tribal_cohesion", "?")
+                            locs_cnt = cached_ov.get("owned_locations", "?")
+                            pop = cached_ov.get("pop", "?")
+                            res_act = cached_ov.get("research_active", "?")
+                            gov_lbl = cached_ov.get("gov_type", "?")
+                        else:
+                            gold = parse_num(p.get("gold"))
+                            inc = parse_num(p.get("inc"))
+                            stab = parse_num(p.get("stab"))
+                            levy = parse_num(p.get("levy"))
+                            coh = p.get("coh", "?")
+                            locs_cnt = p.get("locs", "?")
+                            pop = p.get("pop", "?")
+                            res_act = p.get("res", "?")
+                            gov_lbl = cached_ov.get("gov_type", "?")
+
+                        avg_sat, avg_tgt, _ = compute_estate_health(cached_ov)
+
+                        # Pure model strategic decision on cycle 1 and every brain_every_months
+                        if monthly_count == 1 or (brain_every_months > 0 and monthly_count % brain_every_months == 0):
+                            b_acts, milestone = consult_brain(f"periodic_{monthly_count}m", directive, year)
+                            acts.extend(b_acts)
+                            if milestone:
+                                _, s_err = pause_and_save(milestone, f"Milestone {milestone}")
+                                if s_err <= 30:
+                                    last_err = error_log_lines()
+                                last_checkpoint_save = f"{milestone}.eu5"
+                                acts.append(f"save:{milestone}(+{s_err}e)")
+                                print(f"[MILESTONE] {milestone} saved (+{s_err}e)!", flush=True)
+                                submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Resume Speed 5 after milestone")
+
+                        # Clean pause-around periodic checkpoint save
+                        if save_every > 0 and year > 0 and year >= last_save_year + save_every:
+                            tag_s = str(cached_ov.get("tag") or p.get("tag") or "ono").lower()
+                            snap_name = f"eu5_{tag_s}_cp_{year}"
+                            sres, s_err = pause_and_save(snap_name, f"Checkpoint {year}")
+                            if sres.get("status") == "executed_acked":
+                                last_save_year = year
+                                last_checkpoint_save = f"{snap_name}.eu5"
+                                acts.append(f"save:{snap_name}(+{s_err}e)")
+                                if s_err <= 30:
+                                    last_err = error_log_lines()
                             if wake_reason is None:
                                 submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Resume Speed 5 after checkpoint")
 
-                    # Exact 10-year decade progress report
-                    cur_decade = (year // 10) * 10 if year > 0 else 0
-                    if last_reported_decade == 0 and cur_decade > 0:
-                        last_reported_decade = cur_decade
-                    elif cur_decade > last_reported_decade:
-                        last_reported_decade = cur_decade
-                        refresh_overview_bundle(need_strat=True)
-                        d_sat, d_tgt, _ = compute_estate_health(cached_ov)
-                        drep = write_decade_report(
-                            cur_decade, date, cached_ov, cached_locs, cached_strat,
-                            d_sat, d_tgt, last_checkpoint_save,
-                        )
+                        # Exact 10-year decade progress report
+                        cur_decade = (year // 10) * 10 if year > 0 else 0
+                        if last_reported_decade == 0 and cur_decade > 0:
+                            last_reported_decade = cur_decade
+                        elif cur_decade > last_reported_decade:
+                            last_reported_decade = cur_decade
+                            refresh_overview_bundle(need_strat=True)
+                            d_sat, d_tgt, _ = compute_estate_health(cached_ov)
+                            drep = write_decade_report(
+                                cur_decade, date, cached_ov, cached_locs, cached_strat,
+                                d_sat, d_tgt, last_checkpoint_save,
+                            )
+                            print(
+                                f"[DECADE REPORT] year={cur_decade} date={date} gov={drep['gov_type']} "
+                                f"locs={drep['locs']} pop={drep['pop']} gold={drep['gold']} inc={drep['income']} "
+                                f"stab={drep['stab']} est={d_sat*100:.0f}%/{d_tgt*100:.0f}% levy={drep['levy']} "
+                                f"wars={len(drep['wars'])} charters={drep['charters']} save={last_checkpoint_save}",
+                                flush=True,
+                            )
+
+                        elapsed = time.time() - t_start
+                        mpm = (monthly_count / (elapsed / 60.0)) if elapsed > 3.0 else 0.0
                         print(
-                            f"[DECADE REPORT] year={cur_decade} date={date} gov={drep['gov_type']} "
-                            f"locs={drep['locs']} pop={drep['pop']} gold={drep['gold']} inc={drep['income']} "
-                            f"stab={drep['stab']} est={d_sat*100:.0f}%/{d_tgt*100:.0f}% levy={drep['levy']} "
-                            f"wars={len(drep['wars'])} charters={drep['charters']} save={last_checkpoint_save}",
+                            f"[EVT | monthly | {date}] gov={gov_lbl} locs={locs_cnt} pop={pop} gold={gold:.2f} inc={inc:.3f} "
+                            f"stab={stab:.0f} coh={coh} est={avg_sat*100:.0f}%/{avg_tgt*100:.0f}% "
+                            f"levy={levy:.4f} res={res_act} mpm={mpm:.1f} "
+                            f"err={err_now}(+{err_delta}) acts={acts}",
                             flush=True,
                         )
+                        append_event_log(
+                            {
+                                "event": ev_name,
+                                "month_idx": monthly_count,
+                                "date": date,
+                                "gov": gov_lbl,
+                                "gold": gold,
+                                "inc": inc,
+                                "stab": stab,
+                                "levy": levy,
+                                "locs": locs_cnt,
+                                "pop": pop,
+                                "acts": acts,
+                                "err_delta": err_delta,
+                            }
+                        )
 
-                    elapsed = time.time() - t_start
-                    mpm = (monthly_count / (elapsed / 60.0)) if elapsed > 3.0 else 0.0
-                    print(
-                        f"[EVT | monthly | {date}] gov={gov_lbl} locs={locs_cnt} pop={pop} gold={gold:.2f} inc={inc:.3f} "
-                        f"stab={stab:.0f} coh={coh} est={avg_sat*100:.0f}%/{avg_tgt*100:.0f}% "
-                        f"levy={levy:.4f} res={res_act} mpm={mpm:.1f} "
-                        f"err={err_now}(+{err_delta}) acts={acts}",
-                        flush=True,
-                    )
-                    append_event_log(
-                        {
-                            "event": ev_name,
-                            "month_idx": monthly_count,
-                            "date": date,
-                            "gov": gov_lbl,
-                            "gold": gold,
-                            "inc": inc,
-                            "stab": stab,
-                            "levy": levy,
-                            "locs": locs_cnt,
-                            "pop": pop,
-                            "acts": acts,
-                            "err_delta": err_delta,
-                        }
-                    )
+                        if wake_reason is None and mode == "watch" and max_months > 0 and monthly_count >= max_months:
+                            wake_reason = "MAX_MONTHS_REACHED"
+                            wake_payload = {"date": date, "months": monthly_count, "stab": stab, "gold": gold, "inc": inc, "levy": levy}
 
-                    if wake_reason is None and mode == "watch" and max_months > 0 and monthly_count >= max_months:
-                        wake_reason = "MAX_MONTHS_REACHED"
-                        wake_payload = {"date": date, "months": monthly_count, "stab": stab, "gold": gold, "inc": inc, "levy": levy}
-
-                    if wake_reason is not None:
-                        print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
-                        break
+                        if wake_reason is not None:
+                            print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
+                            break
+                finally:
+                    with hb_lock:
+                        hb_state["in_cycle"] = False
+                        hb_state["last_evt_ts"] = time.monotonic()
 
         return 0
     finally:
