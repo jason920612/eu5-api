@@ -62,9 +62,9 @@ SUPPORTED_ACTION_SCHEMAS = {
     "add_rival": {"target": "country tag"},
     "create_relation": {"target": "country tag", "relation_type": "relation id (e.g. alliance, royal_marriage, military_access)"},
     "change_societal_value": {"value_type": "id from societal_values", "delta": "number in [-100, 100]"},
-    "add_reform": {"reform": "id from government_reforms"},
-    "grant_estate_privilege": {"privilege": "id from estate_privileges"},
-    "enact_policy": {"policy": "policy id"},
+    "add_reform": {"reform_id": "id from government_reforms"},
+    "grant_estate_privilege": {"privilege_id": "id from estate_privileges"},
+    "enact_policy": {"policy_id": "policy id"},
     "create_market": {"location": "owned location tag"},
     "reform_to_monarchy": {},
     "form_country": {"formable": "id from formable_countries"},
@@ -298,16 +298,16 @@ def _validate_proposed_action(act: Any) -> dict[str, Any] | None:
         return {"type": t, "value_type": vt, "delta": delta} if (vt and delta != 0.0) else None
 
     if t == "add_reform":
-        rf = _sanitize_ident(act.get("reform"))
-        return {"type": t, "reform": rf} if rf else None
+        rf = _sanitize_ident(act.get("reform_id") or act.get("reform"))
+        return {"type": t, "reform_id": rf} if rf else None
 
     if t == "grant_estate_privilege":
-        pr = _sanitize_ident(act.get("privilege"))
-        return {"type": t, "privilege": pr} if pr else None
+        pr = _sanitize_ident(act.get("privilege_id") or act.get("privilege"))
+        return {"type": t, "privilege_id": pr} if pr else None
 
     if t == "enact_policy":
-        po = _sanitize_ident(act.get("policy"))
-        return {"type": t, "policy": po} if po else None
+        po = _sanitize_ident(act.get("policy_id") or act.get("policy"))
+        return {"type": t, "policy_id": po} if po else None
 
     if t == "create_market":
         loc = _sanitize_ident(act.get("location"))

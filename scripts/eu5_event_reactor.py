@@ -409,21 +409,21 @@ def execute_brain_action(
 
     if t == "add_reform":
         eb = error_log_lines()
-        res = submit_action("laws", act, f"Model reform {act.get('reform')}")
+        res = submit_action("laws", act, f"Model reform {act.get('reform_id')}")
         ed = error_log_lines() - eb
-        return f"reform:{act.get('reform')}({res.get('status')},+{ed}e)", ""
+        return f"reform:{act.get('reform_id')}({res.get('status')},+{ed}e)", ""
 
     if t == "grant_estate_privilege":
         eb = error_log_lines()
-        res = submit_action("estates", act, f"Model privilege {act.get('privilege')}")
+        res = submit_action("estates", act, f"Model privilege {act.get('privilege_id')}")
         ed = error_log_lines() - eb
-        return f"priv:{act.get('privilege')}({res.get('status')},+{ed}e)", ""
+        return f"priv:{act.get('privilege_id')}({res.get('status')},+{ed}e)", ""
 
     if t == "enact_policy":
         eb = error_log_lines()
-        res = submit_action("laws", act, f"Model policy {act.get('policy')}")
+        res = submit_action("laws", act, f"Model policy {act.get('policy_id')}")
         ed = error_log_lines() - eb
-        return f"policy:{act.get('policy')}({res.get('status')},+{ed}e)", ""
+        return f"policy:{act.get('policy_id')}({res.get('status')},+{ed}e)", ""
 
     if t == "create_relation":
         eb = error_log_lines()
@@ -525,7 +525,7 @@ def execute_brain_action(
         return f"levy:{res.get('status')}", ""
 
     if t == "peace_suggest_and_send":
-        sc, _ = api("POST", "/api/v1/peace/suggest_and_send", {})
+        sc, _ = api("POST", "/api/v1/peace/suggest_and_send", {"send": True})
         return f"peace:{sc}", ""
 
     if t == "change_societal_value":
