@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import pathlib
@@ -28,6 +29,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -70,19 +72,60 @@ SAFE_SURPLUS_SYSTEMS = ["rgo", "buildings"]
 EXPANSION_SYSTEMS = ["colonies", "exploration", "armybuilder", "navybuilder", "replaceadmirals"]
 
 
-def api(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 20.0) -> tuple[int, dict[str, Any]]:
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Content-Type": "application/json"} if body is not None else {}
-    req = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
+_HTTP_TLS = threading.local()
+_BASE_PARTS = urllib.parse.urlparse(BASE)
+_BASE_HOST = _BASE_PARTS.hostname or "127.0.0.1"
+_BASE_PORT = _BASE_PARTS.port or (443 if _BASE_PARTS.scheme == "https" else 80)
+
+
+def _get_conn(timeout: float) -> http.client.HTTPConnection:
+    conn = getattr(_HTTP_TLS, "conn", None)
+    if conn is not None:
+        conn.timeout = timeout
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout)
+        return conn
+    if _BASE_PARTS.scheme == "https":
+        conn = http.client.HTTPSConnection(_BASE_HOST, _BASE_PORT, timeout=timeout)
+    else:
+        conn = http.client.HTTPConnection(_BASE_HOST, _BASE_PORT, timeout=timeout)
+    _HTTP_TLS.conn = conn
+    return conn
+
+
+def _reset_conn() -> None:
+    conn = getattr(_HTTP_TLS, "conn", None)
+    if conn is not None:
         try:
-            return e.code, json.loads(raw)
+            conn.close()
         except Exception:
-            return e.code, {"error": raw}
+            pass
+        _HTTP_TLS.conn = None
+
+
+def api(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 20.0) -> tuple[int, dict[str, Any]]:
+    """HTTP/1.1 Keep-Alive client (reuses 1 socket per thread; retries transient WinError 10055)."""
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Connection": "keep-alive"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    last_err: Exception | None = None
+    for attempt in range(4):
+        try:
+            conn = _get_conn(timeout)
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = resp.status
+            try:
+                return status, json.loads(raw)
+            except Exception:
+                return status, {"error": raw}
+        except (http.client.HTTPException, OSError, urllib.error.URLError) as e:
+            last_err = e
+            _reset_conn()
+            time.sleep(0.4 * (attempt + 1))
+    return 503, {"error": str(last_err)}
 
 
 def parse_num(v: Any) -> float:
