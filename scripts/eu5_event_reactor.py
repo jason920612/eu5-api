@@ -204,51 +204,16 @@ def ensure_reform_cabinet_and_treasury(
     if focus != "aggressive_state_building":
         return acts
 
-    is_tribe = str(ov.get("gov_type") or "") in ("部落", "Tribe", "tribe")
-    if is_tribe and not state_flags.get("cab_auto_off"):
-        submit_action("economy", {"type": "set_automated_system", "system": "cabinetactions", "activate": False}, "Disable cabinetactions AI while reforming Tribe")
-        state_flags["cab_auto_off"] = True
-        acts.append("cab_auto:off")
-    elif (not is_tribe) and state_flags.get("cab_auto_off"):
-        submit_action("economy", {"type": "set_automated_system", "system": "cabinetactions", "activate": True}, "Re-enable cabinetactions AI after Monarchy reform")
-        state_flags["cab_auto_off"] = False
-        acts.append("cab_auto:on")
-
-    cabinet = ov.get("cabinet") or []
-    coh = parse_num(ov.get("legitimacy") or ov.get("tribal_cohesion"))
-    stab = parse_num(ov.get("stability"))
-    has_strengthen = any(("强化政府" in str(c.get("action") or "")) or ("Strengthen" in str(c.get("action") or "")) for c in cabinet)
-    has_stab = any(("稳定" in str(c.get("action") or "")) or ("Stabilize" in str(c.get("action") or "")) for c in cabinet)
-    empty_exists = any(not c.get("action") for c in cabinet)
-
-    if is_tribe and coh < 82.0 and not has_strengthen:
-        if empty_exists:
-            res = submit_action("cabinet", {"type": "assign_cabinet", "action_id": "strengthen_government"}, f"Assign strengthen_government for monarchy reform {date}")
-            if res.get("status") == "executed_acked":
-                acts.append("cabinet:strengthen_government")
-        else:
-            res = force_cabinet_action("strengthen_government", f"Lock strengthen_government for monarchy reform {date}")
-            if res.get("status") == "executed_acked":
-                acts.append("cabinet:force_strengthen_government")
-    elif stab < 20.0 and not has_stab:
-        if empty_exists:
-            res = submit_action("cabinet", {"type": "assign_cabinet", "action_id": "stabilize_country"}, f"Keep stability above floor {date}")
-            if res.get("status") == "executed_acked":
-                acts.append("cabinet:stabilize_country")
-        elif stab < 12.0:
-            res = force_cabinet_action("stabilize_country", f"Emergency stability floor {date}")
-            if res.get("status") == "executed_acked":
-                acts.append("cabinet:force_stabilize")
-
+    # Treasury war-chest saver only; cabinet choices are left freely to Gemini Decision 2.
     gold = parse_num(ov.get("gold"))
     if gold < 120.0 and not state_flags.get("cash_saver_on"):
         for sys_name in CASH_DRAIN_SYSTEMS:
-            submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": False}, f"Treasury saver OFF {sys_name}")
+            submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": False}, f"Treasury saver OFF {sys_name} {date}")
         state_flags["cash_saver_on"] = True
         acts.append("treasury:saver_on")
     elif gold >= 180.0 and state_flags.get("cash_saver_on"):
         for sys_name in SAFE_SURPLUS_SYSTEMS:
-            submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": True}, f"Treasury surplus ON {sys_name}")
+            submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": True}, f"Treasury surplus ON {sys_name} {date}")
         state_flags["cash_saver_on"] = False
         acts.append("treasury:saver_off")
 
@@ -794,7 +759,7 @@ def run_reactor(
         want_on = not (focus == "aggressive_state_building" and sys_name == "subsidizebuildings")
         submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": want_on}, f"Set {sys_name}={want_on}")
     for sys_name in EXPANSION_SYSTEMS:
-        want_on = (not in_domestic) and not (focus == "aggressive_state_building" and sys_name == "cabinetactions")
+        want_on = not in_domestic
         submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": want_on}, f"Set {sys_name}={want_on}")
 
     last_err = error_log_lines()
@@ -810,7 +775,6 @@ def run_reactor(
     spy_count: dict[str, int] = {}
     cb_targets: set[str] = set()
     state_flags: dict[str, Any] = {
-        "cab_auto_off": focus == "aggressive_state_building",
         "cash_saver_on": False,
         "aristo_pushes": 0,
         "centr_pushes": 0,
@@ -1088,7 +1052,7 @@ def run_reactor(
 
                 if ev_name in ("civil_war_won", "ruler_death", "location_owner_changed", "charter_finished", "parliament_started", "parliament_passed"):
                     refresh_overview_bundle(need_strat=(ev_name in ("location_owner_changed", "charter_finished", "civil_war_won")))
-                    if ev_name in ("civil_war_won", "ruler_death"):
+                    if ev_name in ("civil_war_won", "ruler_death") and not use_gemini:
                         acts.extend(ensure_cabinet_for_stability(cached_ov, parse_num(cached_ov.get("stability")), f"Refill cabinet after {ev_name}"))
                     if ev_name in ("civil_war_won", "ruler_death", "location_owner_changed", "charter_finished", "parliament_started"):
                         acts.extend(consult_brain(ev_name, directive))

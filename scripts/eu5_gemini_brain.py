@@ -154,8 +154,8 @@ def _build_decision_questions(context: dict[str, Any]) -> tuple[dict[str, Any], 
             "value_type": "centralization_vs_decentralization",
             "delta": -5.0,
         }
-    if cap_tag and stab >= (45.0 if aggressive else 50.0):
-        primary_criteria["develop_capital"] = f"Assign cabinet to develop_province on capital {cap_tag} (preferred when stability >= {'45' if aggressive else '55'})."
+    if cap_tag:
+        primary_criteria["develop_capital"] = f"Assign cabinet to develop_province on capital {cap_tag} (raises development, tax base, and growth)."
         primary_map["develop_capital"] = {"type": "assign_cabinet", "action_id": "develop_province", "target_location": cap_tag}
 
     if phase != "DOMESTIC" and not charters and gold >= colonize_min_gold:
