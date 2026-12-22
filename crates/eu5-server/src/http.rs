@@ -766,6 +766,8 @@ struct DialogSelectReq {
 struct PeaceActionReq {
     #[serde(default)]
     send: Option<bool>,
+    #[serde(default)]
+    force_gui: Option<bool>,
 }
 
 const IDLE_INGAME_CMD_GUI: &str = "\
@@ -910,12 +912,23 @@ async fn dialog_select(
     }
 }
 
-#[utoipa::path(post, path = "/api/v1/peace/suggest_and_send", responses((status = 200)))]
+#[utoipa::path(post, path = "/api/v1/peace/suggest_and_send", responses((status = 200), (status = 409)))]
 async fn peace_suggest_and_send(
     State(st): State<AppState>,
     body: Option<Json<PeaceActionReq>>,
 ) -> impl IntoResponse {
-    let send = body.and_then(|b| b.send).unwrap_or(false);
+    let req = body.map(|b| b.0);
+    let force_gui = req.as_ref().and_then(|b| b.force_gui).unwrap_or(false);
+    let send = req.as_ref().and_then(|b| b.send).unwrap_or(false);
+    if !force_gui {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "Refusing unsafe hot-reload of PeaceOfferLateralView without force_gui=true (causes C0000005 at 0x00007FF7C1B1EAA5 when the peace view is closed). Use POST /api/v1/actions with kind={\"type\":\"white_peace\",\"target\":\"<TAG>\"} instead."
+            })),
+        );
+    }
     let expr = if send {
         "PeaceOfferLateralView.OnSuggestPeaceOffer;PeaceOfferLateralView.OnOffer"
     } else {

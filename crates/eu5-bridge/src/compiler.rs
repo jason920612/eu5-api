@@ -545,11 +545,13 @@ fn build_live_query_script(req_id: &str, query_type: &str, target: Option<&str>,
 \t\tlimit = {{ can_form = formable_country:IRO_f }}\n\
 \t\tset_local_variable = {{ name = eu5_can_iro value = 1 }}\n\
 \t}}\n\
+\tset_local_variable = {{ name = my_def_str value = defensive_alliance_strength }}\n\
+\tset_local_variable = {{ name = my_levy_sz value = country_total_army_levy_size }}\n\
 \tdebug_log = \"@@EU5API_ROW:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"item\\\":{{\\\"kind\\\":\\\"overview_meta\\\",\\\"est_income\\\":\\\"[GetPlayer.GetEstimatedMonthlyIncome]\\\",\\\"est_trade_tax\\\":\\\"[GetPlayer.GetEstimatedMonthlyIncomeTradeAndTax]\\\",\\\"est_balance_trade\\\":\\\"[GetPlayer.GetEstimatedMonthlyIncomeAccountedForTradeBalance]\\\",\\\"research_active\\\":\\\"[GetPlayer.GetCurrentResearch.IsActive]\\\",\\\"research_name\\\":\\\"[GetPlayer.GetCurrentResearch.GetAdvance.GetNameWithNoTooltip]\\\",\\\"research_progress\\\":\\\"[GetPlayer.GetCurrentResearch.GetProgress]\\\",\\\"research_stored_progress\\\":\\\"[GetPlayer.GetCurrentResearch.GetStoredProgress]\\\",\\\"research_eta\\\":\\\"[GetPlayer.GetCurrentResearch.GetETA]\\\",\\\"sailors\\\":\\\"[GetPlayer.GetCurrencyValue('sailors')]\\\",\\\"max_sailors\\\":\\\"[GetPlayer.GetMaxSailorValue]\\\"}}}}\"\n\
 \tdebug_log = \"@@EU5API_ROW:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"item\\\":{{\\\"kind\\\":\\\"overview_meta\\\",\\\"capital_tag\\\":\\\"[GetPlayer.GetCapital.GetTag]\\\",\\\"capital_key\\\":\\\"[GetPlayer.GetCapital.GetKey]\\\",\\\"capital_name\\\":\\\"[GetPlayer.GetCapital.GetNameWithNoTooltip]\\\",\\\"capital_rank\\\":\\\"[GetPlayer.GetCapital.GetRank.GetNameWithNoTooltip]\\\",\\\"capital_dev\\\":\\\"[GetPlayer.GetCapital.GetDevelopment]\\\",\\\"capital_control\\\":\\\"[GetPlayer.GetCapital.GetControl]\\\",\\\"capital_ma\\\":\\\"[GetPlayer.GetCapital.GetMarketAccess]\\\",\\\"capital_tax_base\\\":\\\"[GetPlayer.GetCapital.GetTotalTaxBase]\\\",\\\"capital_raw\\\":\\\"[GetPlayer.GetCapital.GetRawMaterial.GetKey]\\\"}}}}\"\n\
-\tdebug_log = \"@@EU5API_ROW:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"item\\\":{{\\\"kind\\\":\\\"overview_meta\\\",\\\"societal_values\\\":{{\\\"centralization_vs_decentralization\\\":\\\"[SCOPE.GetLocalVariable('sv_cent').GetValue]\\\",\\\"aristocracy_vs_plutocracy\\\":\\\"[SCOPE.GetLocalVariable('sv_aris').GetValue]\\\",\\\"traditionalist_vs_innovative\\\":\\\"[SCOPE.GetLocalVariable('sv_trad').GetValue]\\\",\\\"spiritualist_vs_humanist\\\":\\\"[SCOPE.GetLocalVariable('sv_spir').GetValue]\\\",\\\"serfdom_vs_free_subjects\\\":\\\"[SCOPE.GetLocalVariable('sv_serf').GetValue]\\\",\\\"mercantilism_vs_free_trade\\\":\\\"[SCOPE.GetLocalVariable('sv_merc').GetValue]\\\",\\\"belligerent_vs_conciliatory\\\":\\\"[SCOPE.GetLocalVariable('sv_bell').GetValue]\\\",\\\"quality_vs_quantity\\\":\\\"[SCOPE.GetLocalVariable('sv_qual').GetValue]\\\"}},\\\"can_reform_monarchy\\\":\\\"[SCOPE.GetLocalVariable('eu5_can_monarchy').GetValue]\\\",\\\"can_form_iro\\\":\\\"[SCOPE.GetLocalVariable('eu5_can_iro').GetValue]\\\"}}}}\"\n\
+\tdebug_log = \"@@EU5API_ROW:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"item\\\":{{\\\"kind\\\":\\\"overview_meta\\\",\\\"societal_values\\\":{{\\\"centralization_vs_decentralization\\\":\\\"[SCOPE.GetLocalVariable('sv_cent').GetValue]\\\",\\\"aristocracy_vs_plutocracy\\\":\\\"[SCOPE.GetLocalVariable('sv_aris').GetValue]\\\",\\\"traditionalist_vs_innovative\\\":\\\"[SCOPE.GetLocalVariable('sv_trad').GetValue]\\\",\\\"spiritualist_vs_humanist\\\":\\\"[SCOPE.GetLocalVariable('sv_spir').GetValue]\\\",\\\"serfdom_vs_free_subjects\\\":\\\"[SCOPE.GetLocalVariable('sv_serf').GetValue]\\\",\\\"mercantilism_vs_free_trade\\\":\\\"[SCOPE.GetLocalVariable('sv_merc').GetValue]\\\",\\\"belligerent_vs_conciliatory\\\":\\\"[SCOPE.GetLocalVariable('sv_bell').GetValue]\\\",\\\"quality_vs_quantity\\\":\\\"[SCOPE.GetLocalVariable('sv_qual').GetValue]\\\"}},\\\"can_reform_monarchy\\\":\\\"[SCOPE.GetLocalVariable('eu5_can_monarchy').GetValue]\\\",\\\"can_form_iro\\\":\\\"[SCOPE.GetLocalVariable('eu5_can_iro').GetValue]\\\",\\\"my_defensive_alliance_strength\\\":\\\"[SCOPE.GetLocalVariable('my_def_str').GetValue]\\\",\\\"my_army_levy_size\\\":\\\"[SCOPE.GetLocalVariable('my_levy_sz').GetValue]\\\"}}}}\"\n\
 \tif = {{\n\
-\t\tlimit = {{ always = no has_local_variable = sv_cent has_local_variable = sv_aris has_local_variable = sv_trad has_local_variable = sv_spir has_local_variable = sv_serf has_local_variable = sv_merc has_local_variable = sv_bell has_local_variable = sv_qual has_local_variable = eu5_can_monarchy has_local_variable = eu5_can_iro }}\n\
+\t\tlimit = {{ always = no has_local_variable = sv_cent has_local_variable = sv_aris has_local_variable = sv_trad has_local_variable = sv_spir has_local_variable = sv_serf has_local_variable = sv_merc has_local_variable = sv_bell has_local_variable = sv_qual has_local_variable = eu5_can_monarchy has_local_variable = eu5_can_iro has_local_variable = my_def_str has_local_variable = my_levy_sz }}\n\
 \t}}\n\
 \tif = {{\n\
 \t\tlimit = {{ has_ruler = yes }}\n\
@@ -606,7 +608,20 @@ fn build_live_query_script(req_id: &str, query_type: &str, target: Option<&str>,
 \t\tdebug_log = \"@@EU5API_ROW:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"item\\\":{{\\\"kind\\\":\\\"market\\\",\\\"name\\\":\\\"[THIS.GetMarket.GetNameWithNoTooltip]\\\",\\\"center_tag\\\":\\\"[THIS.GetMarket.GetCenterLocation.GetTag]\\\",\\\"center_key\\\":\\\"[THIS.GetMarket.GetCenterLocation.GetKey]\\\",\\\"total_traded\\\":\\\"[THIS.GetMarket.GetTotalValueTraded]\\\",\\\"total_prod\\\":\\\"[THIS.GetMarket.GetTotalProductionValue]\\\",\\\"merchant_cap\\\":\\\"[THIS.GetMarket.GetMerchantTotalCapacityInMarket]\\\"}}}}\"\n\
 \t}}\n\
 \tevery_neighbor_country = {{\n\
-\t\tdebug_log = \"@@EU5API_ROW:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"item\\\":{{\\\"kind\\\":\\\"neighbor_country\\\",\\\"tag\\\":\\\"[THIS.GetCountry.GetTag]\\\",\\\"name\\\":\\\"[THIS.GetCountry.GetNameWithNoTooltip]\\\",\\\"gp_rank\\\":\\\"[THIS.GetCountry.GetGreatPowerRank]\\\",\\\"owned_locations\\\":\\\"[THIS.GetCountry.GetOwnedLocationCount]\\\",\\\"pop\\\":\\\"[THIS.GetCountry.GetTotalPopulationNoLink]\\\",\\\"gold\\\":\\\"[THIS.GetCountry.GetCurrencyValue('gold')]\\\",\\\"army_size\\\":\\\"[THIS.GetCountry.GetArmySize]\\\",\\\"navy_size\\\":\\\"[THIS.GetCountry.GetNavySizeValue]\\\",\\\"levy_power\\\":\\\"[THIS.GetCountry.GetArmyLevyPowerValue]\\\"}}}}\"\n\
+\t\tset_local_variable = {{ name = nb_truce value = 0 }}\n\
+\t\tif = {{ limit = {{ has_truce_with = root }} set_local_variable = {{ name = nb_truce value = 1 }} }}\n\
+\t\tset_local_variable = {{ name = nb_war value = 0 }}\n\
+\t\tif = {{ limit = {{ is_at_war_with = root }} set_local_variable = {{ name = nb_war value = 1 }} }}\n\
+\t\tset_local_variable = {{ name = nb_ally value = 0 }}\n\
+\t\tif = {{ limit = {{ has_mutual_scripted_relation = {{ type = relation_type:alliance target = root }} }} set_local_variable = {{ name = nb_ally value = 1 }} }}\n\
+\t\tset_local_variable = {{ name = nb_cb value = 0 }}\n\
+\t\tif = {{ limit = {{ root = {{ has_casus_belli_on = prev }} }} set_local_variable = {{ name = nb_cb value = 1 }} }}\n\
+\t\tset_local_variable = {{ name = nb_can_war value = 0 }}\n\
+\t\tif = {{ limit = {{ root = {{ can_declare_war_on = prev }} }} set_local_variable = {{ name = nb_can_war value = 1 }} }}\n\
+\t\tset_local_variable = {{ name = nb_def_str value = defensive_alliance_strength }}\n\
+\t\tset_local_variable = {{ name = nb_levy_sz value = country_total_army_levy_size }}\n\
+\t\tdebug_log = \"@@EU5API_ROW:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"item\\\":{{\\\"kind\\\":\\\"neighbor_country\\\",\\\"tag\\\":\\\"[THIS.GetCountry.GetTag]\\\",\\\"name\\\":\\\"[THIS.GetCountry.GetNameWithNoTooltip]\\\",\\\"gp_rank\\\":\\\"[THIS.GetCountry.GetGreatPowerRank]\\\",\\\"owned_locations\\\":\\\"[THIS.GetCountry.GetOwnedLocationCount]\\\",\\\"pop\\\":\\\"[THIS.GetCountry.GetTotalPopulationNoLink]\\\",\\\"gold\\\":\\\"[THIS.GetCountry.GetCurrencyValue('gold')]\\\",\\\"army_size\\\":\\\"[THIS.GetCountry.GetArmySize]\\\",\\\"navy_size\\\":\\\"[THIS.GetCountry.GetNavySizeValue]\\\",\\\"levy_power\\\":\\\"[THIS.GetCountry.GetArmyLevyPowerValue]\\\",\\\"has_truce\\\":\\\"[SCOPE.GetLocalVariable('nb_truce').GetValue]\\\",\\\"at_war\\\":\\\"[SCOPE.GetLocalVariable('nb_war').GetValue]\\\",\\\"is_ally\\\":\\\"[SCOPE.GetLocalVariable('nb_ally').GetValue]\\\",\\\"we_have_cb\\\":\\\"[SCOPE.GetLocalVariable('nb_cb').GetValue]\\\",\\\"can_declare_war\\\":\\\"[SCOPE.GetLocalVariable('nb_can_war').GetValue]\\\",\\\"defensive_alliance_strength\\\":\\\"[SCOPE.GetLocalVariable('nb_def_str').GetValue]\\\",\\\"army_levy_size\\\":\\\"[SCOPE.GetLocalVariable('nb_levy_sz').GetValue]\\\"}}}}\"\n\
+\t\tif = {{ limit = {{ always = no has_local_variable = nb_truce has_local_variable = nb_war has_local_variable = nb_ally has_local_variable = nb_cb has_local_variable = nb_can_war has_local_variable = nb_def_str has_local_variable = nb_levy_sz }} }}\n\
 \t}}\n\
 \tevery_subject = {{\n\
 \t\tdebug_log = \"@@EU5API_ROW:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"item\\\":{{\\\"kind\\\":\\\"subject\\\",\\\"tag\\\":\\\"[THIS.GetCountry.GetTag]\\\",\\\"name\\\":\\\"[THIS.GetCountry.GetNameWithNoTooltip]\\\",\\\"pop\\\":\\\"[THIS.GetCountry.GetTotalPopulationNoLink]\\\",\\\"owned_locations\\\":\\\"[THIS.GetCountry.GetOwnedLocationCount]\\\",\\\"army_size\\\":\\\"[THIS.GetCountry.GetArmySize]\\\"}}}}\"\n\
@@ -912,9 +927,14 @@ pub fn compile_action(
         ActionKind::RaiseAllLevies { unit_type } => {
             route = "poll_script".to_string();
             let ut = if unit_type.eq_ignore_ascii_case("navy") { "navy" } else { "army" };
+            let assist = if ut == "army" {
+                "\tevery_army = { move_to_assist_on_adjacent_combat = yes }\n"
+            } else {
+                ""
+            };
             let body = format!(
                 "\traise_all_levies = {{ type = {ut} }}\n\
-\tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"kind\\\":\\\"raise_all_levies\\\",\\\"unit_type\\\":\\\"{ut}\\\",\\\"army_size\\\":\\\"[GetPlayer.GetArmySize]\\\",\\\"date\\\":\\\"[GetDateString]\\\"}}\""
+{assist}\tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"kind\\\":\\\"raise_all_levies\\\",\\\"unit_type\\\":\\\"{ut}\\\",\\\"army_size\\\":\\\"[GetPlayer.GetArmySize]\\\",\\\"date\\\":\\\"[GetDateString]\\\"}}\""
             );
             run_script = Some(wrap_idempotent_poll(req_id, &body));
             expects_ack = true;
@@ -925,16 +945,22 @@ pub fn compile_action(
             let body = if let Some(cb_raw) = cb {
                 let cbt = sanitize_ident(cb_raw);
                 format!(
-                    "\tdeclare_war_with_cb = {{\n\
-\t\ttarget = c:{tgt}\n\
-\t\ttype = casus_belli:{cbt}\n\
-\t\tapply_declaration_costs = yes\n\
+                    "\tif = {{\n\
+\t\tlimit = {{ exists = c:{tgt} NOT = {{ is_at_war_with = c:{tgt} }} }}\n\
+\t\tdeclare_war_with_cb = {{\n\
+\t\t\ttarget = c:{tgt}\n\
+\t\t\ttype = casus_belli:{cbt}\n\
+\t\t\tapply_declaration_costs = yes\n\
+\t\t}}\n\
 \t}}\n\
 \tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"kind\\\":\\\"declare_war\\\",\\\"target\\\":\\\"{tgt}\\\",\\\"cb\\\":\\\"{cbt}\\\",\\\"date\\\":\\\"[GetDateString]\\\"}}\""
                 )
             } else {
                 format!(
-                    "\tdeclare_war = c:{tgt}\n\
+                    "\tif = {{\n\
+\t\tlimit = {{ exists = c:{tgt} NOT = {{ is_at_war_with = c:{tgt} }} }}\n\
+\t\tdeclare_war = c:{tgt}\n\
+\t}}\n\
 \tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"kind\\\":\\\"declare_war\\\",\\\"target\\\":\\\"{tgt}\\\",\\\"date\\\":\\\"[GetDateString]\\\"}}\""
                 )
             };
@@ -1753,7 +1779,73 @@ mod tests {
         assert!(ov_s.contains("has_ruler = yes"), "{ov_s}");
         assert!(ov_s.contains("GetFullRulerName"), "{ov_s}");
         assert!(ov_s.contains("\\\"ruler\\\":\\\"\\\""), "{ov_s}");
+        assert!(ov_s.contains("my_def_str"), "{ov_s}");
+        assert!(ov_s.contains("my_levy_sz"), "{ov_s}");
         assert!(!ov_s.contains("save_scope_as"), "{ov_s}");
+
+        let st_q = compile_action(
+            "reg_st_nbr",
+            &ActionRequest {
+                domain: ActionDomain::Script,
+                kind: ActionKind::LiveQuery {
+                    query_type: "strategic".into(),
+                    target: None,
+                    limit: None,
+                },
+                intent: "st".into(),
+                formula_refs: vec![],
+                expected_delta: None,
+                visualize: None,
+                dry_run: true,
+            },
+            false,
+            &kb,
+            false,
+        );
+        let st_s = st_q.run_script_content.unwrap();
+        assert!(st_s.contains("has_truce_with = root"), "{st_s}");
+        assert!(st_s.contains("is_at_war_with = root"), "{st_s}");
+        assert!(st_s.contains("has_casus_belli_on = prev"), "{st_s}");
+        assert!(st_s.contains("can_declare_war_on = prev"), "{st_s}");
+        assert!(st_s.contains("defensive_alliance_strength"), "{st_s}");
+        assert!(st_s.contains("country_total_army_levy_size"), "{st_s}");
+        assert!(!st_s.contains("save_scope_as"), "{st_s}");
+
+        let dw = compile_action(
+            "reg_dw",
+            &ActionRequest {
+                domain: ActionDomain::Military,
+                kind: ActionKind::DeclareWar { target: "aco".into(), cb: Some("cb_conquest".into()) },
+                intent: "dw".into(),
+                formula_refs: vec![],
+                expected_delta: None,
+                visualize: None,
+                dry_run: true,
+            },
+            false,
+            &kb,
+            false,
+        );
+        let dw_s = dw.run_script_content.unwrap();
+        assert!(dw_s.contains("NOT = { is_at_war_with = c:ACO }"), "{dw_s}");
+
+        let rl = compile_action(
+            "reg_rl",
+            &ActionRequest {
+                domain: ActionDomain::Military,
+                kind: ActionKind::RaiseAllLevies { unit_type: "army".into() },
+                intent: "rl".into(),
+                formula_refs: vec![],
+                expected_delta: None,
+                visualize: None,
+                dry_run: true,
+            },
+            false,
+            &kb,
+            false,
+        );
+        let rl_s = rl.run_script_content.unwrap();
+        assert!(rl_s.contains("move_to_assist_on_adjacent_combat = yes"), "{rl_s}");
 
         let wp = compile_action(
             "reg_wp",

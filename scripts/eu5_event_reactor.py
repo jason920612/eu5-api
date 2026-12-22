@@ -343,6 +343,58 @@ def discover_uncolonized_provs(locs: list[dict[str, Any]], tried_provs: set[str]
     return found
 
 
+def _memory_path(tag: str) -> pathlib.Path:
+    safe_tag = re.sub(r"[^A-Za-z0-9_]", "", str(tag or "EU5").upper()) or "EU5"
+    return REPO_ROOT / "data" / f"campaign_memory_{safe_tag}.json"
+
+
+def load_campaign_memory(tag: str) -> dict[str, Any]:
+    p = _memory_path(tag)
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("tag", tag.upper())
+                data.setdefault("rolling_summary", "")
+                data.setdefault("milestones", [])
+                data.setdefault("history", [])
+                return data
+        except Exception:
+            pass
+    return {"tag": tag.upper(), "rolling_summary": "", "milestones": [], "history": []}
+
+
+def save_campaign_memory(tag: str, mem: dict[str, Any]) -> None:
+    p = _memory_path(tag)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(mem, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _snapshot_state_brief(ov: dict[str, Any], strat: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "gov": str(ov.get("gov_type") or ""),
+        "locs": int(parse_num(ov.get("owned_locations"))),
+        "pop": int(parse_num(ov.get("pop"))),
+        "gold": round(parse_num(ov.get("gold")), 2),
+        "stab": round(parse_num(ov.get("stability")), 1),
+        "levy_sz": round(parse_num(ov.get("my_army_levy_size")), 1),
+        "levy": round(parse_num(ov.get("levy_power")), 4),
+        "wars": len(strat.get("wars") or ov.get("active_wars") or []),
+    }
+
+
+def _format_state_delta(before: dict[str, Any], after: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for k, fmt in (("locs", "+d"), ("pop", "+d"), ("gold", "+.2f"), ("stab", "+.0f"), ("levy_sz", "+.0f"), ("wars", "+d")):
+        if k in before and k in after:
+            d = after[k] - before[k]
+            if d != 0 or k in ("pop", "gold", "stab", "locs"):
+                parts.append(f"{k}:{format(d, fmt)}")
+    if before.get("gov") and after.get("gov") and before["gov"] != after["gov"]:
+        parts.append(f"gov:{before['gov']}->{after['gov']}")
+    return ", ".join(parts)
+
+
 def build_brain_context(
     trigger_event: str,
     directive: dict[str, Any],
@@ -353,10 +405,14 @@ def build_brain_context(
     road_cands: list[str],
     recent_actions: list[str],
     state_building: dict[str, Any],
+    context_summary: dict[str, Any] | None = None,
+    previous_decisions_context: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
         "trigger_event": trigger_event,
         "state_building": state_building,
+        "context_summary": context_summary or {},
+        "previous_decisions_context": (previous_decisions_context or [])[-6:],
         "directive": {
             "focus": directive.get("focus"),
             "target_country": directive.get("target_country"),
@@ -373,6 +429,8 @@ def build_brain_context(
             "locs": ov.get("owned_locations"),
             "levy_power": ov.get("levy_power"),
             "army_size": ov.get("army_size"),
+            "my_army_levy_size": ov.get("my_army_levy_size"),
+            "my_defensive_alliance_strength": ov.get("my_defensive_alliance_strength"),
             "diplomats": ov.get("diplomats"),
             "capital_tag": ov.get("capital_tag"),
             "capital_rank": ov.get("capital_rank"),
@@ -586,9 +644,7 @@ def execute_brain_action(
         return f"levy:{res.get('status')}", ""
 
     if t == "peace_suggest_and_send":
-        sc, _ = api("POST", "/api/v1/peace/suggest_and_send", {"send": True})
-        time.sleep(0.5)
-        return f"peace:{sc}", ""
+        return "peace_skipped(use_white_peace)", ""
 
     if t == "change_societal_value":
         res = submit_action("laws", act, "Model societal value")
@@ -845,9 +901,29 @@ def run_reactor(
             "cash_saver_on": state_flags.get("cash_saver_on"),
             "expansion_auto_on": state_flags.get("expansion_auto_on"),
         }
+        mem = load_campaign_memory(my_tag)
+        cur_snap = _snapshot_state_brief(cached_ov, cached_strat)
+        hist: list[dict[str, Any]] = mem.get("history") or []
+        if hist and not hist[-1].get("observed_delta"):
+            prev_sb = hist[-1].get("state_before") or {}
+            hist[-1]["observed_delta"] = _format_state_delta(prev_sb, cur_snap)
+        nbrs = cached_strat.get("neighbor_countries") or []
+        campaign_facts = {
+            "active_truces": [str(n.get("tag") or "") for n in nbrs if parse_num(n.get("has_truce")) >= 1.0 and n.get("tag")],
+            "active_allies": [str(n.get("tag") or "") for n in nbrs if parse_num(n.get("is_ally")) >= 1.0 and n.get("tag")],
+            "active_wars_with": [str(n.get("tag") or "") for n in nbrs if parse_num(n.get("at_war")) >= 1.0 and n.get("tag")],
+            "milestones": (mem.get("milestones") or [])[-8:],
+            "trend_since_earliest_in_window": _format_state_delta(hist[0].get("state_before") or {}, cur_snap) if hist else "",
+        }
+        ctx_summary = {
+            "rolling_summary": str(mem.get("rolling_summary") or ""),
+            "campaign_facts": campaign_facts,
+        }
         ctx = build_brain_context(
             trigger_event, directive, cached_ov, cached_locs, cached_strat,
             uncol, road_cands, recent_actions, sb_summary,
+            context_summary=ctx_summary,
+            previous_decisions_context=hist[-6:],
         )
         try:
             dec = decide_with_gemini(ctx, model=gemini_model, timeout=15.0)
@@ -862,6 +938,24 @@ def run_reactor(
                     exec_acts.append(res_lbl)
                 if ms:
                     milestone = ms
+            upd_sum = str(dec.get("updated_context_summary") or "").strip()
+            if upd_sum:
+                mem["rolling_summary"] = upd_sum[:480]
+            date_lbl = str(cached_ov.get("date") or "")
+            for lbl in exec_acts:
+                if any(lbl.startswith(pfx) for pfx in ("FLIP_GOV:", "FORM_COUNTRY:", "war:", "wpeace:", "charter:")):
+                    mem.setdefault("milestones", []).append(f"{date_lbl}: {lbl}")
+            mem["milestones"] = (mem.get("milestones") or [])[-12:]
+            hist.append({
+                "date": date_lbl,
+                "event": trigger_event,
+                "state_before": cur_snap,
+                "chosen_actions": exec_acts,
+                "reasoning": str(dec.get("reasoning") or "")[:200],
+                "observed_delta": "",
+            })
+            mem["history"] = hist[-6:]
+            save_campaign_memory(my_tag, mem)
             print(
                 f"[DECISION | {dec['model']} | {dec['latency_ms']}ms | ${dec.get('cost', 0.0):.5f} | {trigger_event}] "
                 f"{dec['reasoning']} -> {exec_acts}",

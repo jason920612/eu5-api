@@ -55,7 +55,6 @@ SUPPORTED_ACTION_SCHEMAS = {
     "take_estate_loan": {"amount": "optional number (e.g. 80)", "interest": "optional (e.g. 0.05)", "months": "optional int (e.g. 60)"},
     "declare_war": {"target": "neighbor country tag", "cb": "id from casus_belli"},
     "raise_all_levies": {"unit_type": "'army' or 'navy'"},
-    "peace_suggest_and_send": {},
     "white_peace": {"target": "country tag at war"},
     "add_spy_network": {"target": "country tag", "value": "optional number (e.g. 10)"},
     "add_casus_belli": {"target": "country tag", "cb": "id from casus_belli"},
@@ -268,7 +267,7 @@ def _validate_proposed_action(act: Any) -> dict[str, Any] | None:
         ut = "navy" if str(act.get("unit_type") or "").lower() == "navy" else "army"
         return {"type": t, "unit_type": ut}
 
-    if t in ("peace_suggest_and_send", "reform_to_monarchy"):
+    if t == "reform_to_monarchy":
         return {"type": t}
 
     if t == "white_peace":
@@ -349,23 +348,37 @@ def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
     iro_tags = {"ONO", "MOH", "ONE", "CAY", "SEN", "TUS", "GYO", "ONY"}
     active_tag = str(ov.get("tag") or "").upper()
     is_iro_tag = active_tag in iro_tags
-    state_rules: dict[str, str] = {
-        "tribe_to_monarchy": (
+    gov_str = str(ov.get("gov_type") or "").strip().lower()
+    is_tribe = gov_str in ("部落", "tribe")
+    my_levy_sz = _parse_num(ov.get("my_army_levy_size"))
+    state_rules: dict[str, str] = {}
+    if is_tribe:
+        state_rules["tribe_to_monarchy"] = (
             "Requires government_type=tribe, at_war=no, legitimacy>80, stability>0, "
             "centralization_vs_decentralization<0, aristocracy_vs_plutocracy<-25 "
             "(negative delta moves left toward centralization/aristocracy); "
             "once can_reform_monarchy==1, reform_to_monarchy succeeds."
-        ),
-    }
+        )
     if is_iro_tag:
         state_rules["form_iroquois_IRO_f"] = (
             "Requires >=80% of locations across onondowaga_province, gayogohono_province, "
             "onondagega_province, onyotaaka_province, kanienkehaka_province; "
             "once can_form_iro==1, form_country with formable='IRO_f' succeeds."
         )
+    enriched_neighbors: list[dict[str, Any]] = []
+    for nb in (context.get("neighbor_countries") or []):
+        if not isinstance(nb, dict):
+            continue
+        item = dict(nb)
+        nb_levy_sz = _parse_num(item.get("army_levy_size"))
+        if my_levy_sz > 0 and nb_levy_sz > 0:
+            item["strength_ratio_vs_us"] = round(nb_levy_sz / my_levy_sz, 2)
+        enriched_neighbors.append(item)
     out = {
         "trigger_event": context.get("trigger_event"),
         "directive": context.get("directive") or {},
+        "context_summary": context.get("context_summary") or {},
+        "previous_decisions_context": (context.get("previous_decisions_context") or [])[-6:],
         "tag": ov.get("tag"),
         "date": ov.get("date"),
         "gold": ov.get("gold"),
@@ -377,14 +390,20 @@ def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
         "owned_locations_count": ov.get("locs"),
         "levy_power": ov.get("levy_power"),
         "army_size": ov.get("army_size"),
+        "my_army_levy_size": ov.get("my_army_levy_size"),
+        "my_defensive_alliance_strength": ov.get("my_defensive_alliance_strength"),
         "diplomats": ov.get("diplomats"),
         "capital_tag": ov.get("capital_tag"),
         "capital_rank": ov.get("capital_rank"),
         "gov_type": ov.get("gov_type"),
         "legitimacy": ov.get("legitimacy"),
         "societal_values": ov.get("societal_values") or {},
-        "can_reform_monarchy": ov.get("can_reform_monarchy"),
         "eu5_state_building_rules": state_rules,
+        "engine_capabilities_note": (
+            "API can raise levies and enable adjacent-combat assist, and negotiate white_peace; "
+            "offensive tactical army marching/sieging is NOT automated by API. "
+            "Declaring war while has_truce==1 incurs a ~-50 stability truce-break penalty."
+        ),
         "state_building": context.get("state_building") or {},
         "in_confederation": bool((context.get("state_building") or {}).get("in_confederation")),
         "research": ov.get("research_name"),
@@ -395,9 +414,11 @@ def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
         "owned_locations": context.get("owned_locations") or [],
         "uncolonized_neighbor_provinces": context.get("uncolonized_neighbor_provinces") or [],
         "owned_road_candidates": context.get("owned_road_candidates") or [],
-        "neighbor_countries": context.get("neighbor_countries") or [],
+        "neighbor_countries": enriched_neighbors,
         "recent_actions": (context.get("recent_actions") or [])[-10:],
     }
+    if is_tribe:
+        out["can_reform_monarchy"] = ov.get("can_reform_monarchy")
     if is_iro_tag:
         out["can_form_iro"] = ov.get("can_form_iro")
     return out
@@ -455,15 +476,19 @@ def _propose_dynamic_candidates(
 ) -> tuple[dict[str, str], dict[str, dict[str, Any]], dict[str, str], dict[str, dict[str, Any]], dict[str, Any]]:
     """Stage 1: Ask the model to dynamically generate legal candidate actions from live state + catalog."""
     system_prompt = (
-        "You are Stage 1 (Dynamic Action Proposer) for a grand-strategy AI playing Europa Universalis V (EU5). "
-        "Given the live game state, user directive, supported engine action schemas, and reflected EU5 entity catalog IDs, "
-        "dynamically propose the most relevant concrete candidate actions for THIS exact moment.\n"
+        "You are Stage 1 (Dynamic Action Proposer & Memory Summarizer) for a grand-strategy AI playing Europa Universalis V (EU5). "
+        "Given the live game state, context_summary, previous_decisions_context (with observed_delta outcomes), user directive, "
+        "supported engine action schemas, and reflected EU5 entity catalog IDs, "
+        "dynamically propose the most relevant concrete candidate actions for THIS exact moment AND update the rolling context summary.\n"
         "Return ONLY valid JSON with this exact shape:\n"
         "{\n"
+        '  "updated_context_summary": "concise <=450-char rolling summary integrating prior summary, recent action outcomes, active truces/wars, relative neighbor strengths, and current trajectory",\n'
         '  "primary_candidates": [{"key": "short_unique_key", "description": "concise reason/cost", "action": {"type": "...", ...}}],\n'
         '  "secondary_candidates": [{"key": "short_unique_key", "description": "concise reason", "action": {"type": "...", ...}}]\n'
         "}\n"
         "Rules:\n"
+        "- Review context_summary and previous_decisions_context before proposing so you avoid repeating failed loops, "
+        "respect active truces (has_truce==1 incurs ~-50 stability penalty), and weigh strength_ratio_vs_us / defensive_alliance_strength.\n"
         "- Propose 4 to 7 diverse primary_candidates and 2 to 5 secondary_candidates.\n"
         "- Use ONLY real IDs from the provided state (location tags, province_definition tags, neighbor tags) "
         "and the provided reflected EU5 catalog (cabinet_actions, building_types, road_types, location_ranks, "
@@ -545,6 +570,10 @@ def _propose_dynamic_candidates(
         else:
             fallback_used = False
 
+        prev_summary = str((state.get("context_summary") or {}).get("rolling_summary") or "").strip()
+        raw_upd_summary = str(parsed.get("updated_context_summary") or "").strip()
+        updated_summary = raw_upd_summary[:480] if raw_upd_summary else prev_summary
+
         meta = {
             "proposer_model": used_model,
             "proposer_latency_ms": latency_ms,
@@ -552,11 +581,13 @@ def _propose_dynamic_candidates(
             "proposer_fallback": fallback_used,
             "proposed_primary": list(p_map.keys()),
             "proposed_secondary": list(s_map.keys()),
+            "updated_context_summary": updated_summary,
         }
         return p_crit, p_map, s_crit, s_map, meta
     except Exception as err:
         latency_ms = int((time.time() - t0) * 1000)
         p_crit, p_map, s_crit, s_map = _emergency_catalog_candidates(state, catalog)
+        prev_summary = str((state.get("context_summary") or {}).get("rolling_summary") or "").strip()
         meta = {
             "proposer_model": f"fallback:{type(err).__name__}",
             "proposer_latency_ms": latency_ms,
@@ -565,6 +596,7 @@ def _propose_dynamic_candidates(
             "proposer_error": str(err)[:200],
             "proposed_primary": list(p_map.keys()),
             "proposed_secondary": list(s_map.keys()),
+            "updated_context_summary": prev_summary,
         }
         return p_crit, p_map, s_crit, s_map, meta
 
@@ -623,6 +655,8 @@ def decide_with_gemini_decision(
             "type": "choice",
             "instructions": (
                 f"You are commanding {my_tag} in EU5 (user focus={focus}).{target_clause} "
+                "Review context_summary and previous_decisions_context (outcomes of recent actions, active truces, "
+                "and relative military strength vs neighbors) before scoring. "
                 "Pick the single best primary action from these dynamically proposed candidates. "
                 "The highest-probability choice (argmax) will ALWAYS execute directly."
             ),
@@ -631,6 +665,7 @@ def decide_with_gemini_decision(
         "secondary_action": {
             "type": "choice",
             "instructions": (
+                "Review context_summary, previous_decisions_context, active truces, and relative military strength. "
                 "Pick the single best optional secondary action (or 'none'). "
                 "The highest-probability choice (argmax) will ALWAYS execute directly."
             ),
@@ -723,6 +758,7 @@ def decide_with_gemini_decision(
         "crisis_score": round(crisis_score, 4),
         "toggles": toggles,
         "reasoning": reasoning,
+        "updated_context_summary": p_meta.get("updated_context_summary", ""),
         "actions": actions,
     }
 
