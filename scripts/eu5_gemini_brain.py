@@ -105,6 +105,15 @@ def _build_decision_questions(context: dict[str, Any]) -> tuple[dict[str, Any], 
     cap_tag = str(ov.get("capital_tag") or "").strip()
     cap_rank = str(ov.get("capital_rank") or "").strip()
     gov_type = str(ov.get("gov_type") or "").strip()
+    legitimacy = _parse_num(ov.get("legitimacy") or ov.get("coh"))
+    cabinet_actions = [str(c.get("action") or "") for c in (ov.get("cabinet") or [])]
+    has_strengthen = any(("强化政府" in a) or ("Strengthen" in a) for a in cabinet_actions)
+    has_stab = any(("稳定" in a) or ("Stabilize" in a) for a in cabinet_actions)
+    sb_state = context.get("state_building") or {}
+    aristo_pushes = int(sb_state.get("aristo_pushes") or 0)
+    centr_pushes = int(sb_state.get("centr_pushes") or 0)
+    in_confederation = bool(sb_state.get("in_confederation"))
+    is_tribe = gov_type in ("部落", "Tribe", "tribe")
     uncol_provs = list(context.get("uncolonized_neighbor_provinces") or [])
     road_cands = list(context.get("owned_road_candidates") or [])
     nbrs = list(context.get("neighbor_countries") or [])
@@ -115,23 +124,30 @@ def _build_decision_questions(context: dict[str, Any]) -> tuple[dict[str, Any], 
     war_ratio = 1.05 if aggressive else 1.25
 
     primary_criteria: dict[str, str] = {
-        "hold_and_save": "Take no manual primary action; let EU5 native automation run and accumulate treasury/stability.",
-        "stabilize_cabinet": f"Assign cabinet to stabilize_country (current stability={stab:.0f}; strongly preferred when stability < 55).",
+        "hold_and_save": "Take no manual primary action; let EU5 accumulate treasury/stability/cohesion (preferred when gold < 80g and cabinet is already on target).",
     }
-    primary_map: dict[str, dict[str, Any]] = {
-        "stabilize_cabinet": {"type": "assign_cabinet", "action_id": "stabilize_country"},
-    }
-    if gov_type in ("部落", "Tribe") and aggressive:
+    primary_map: dict[str, dict[str, Any]] = {}
+    if not has_stab:
+        primary_criteria["stabilize_cabinet"] = f"Assign cabinet to stabilize_country (current stability={stab:.0f}; preferred when stability < 55 and no slot is stabilizing)."
+        primary_map["stabilize_cabinet"] = {"type": "assign_cabinet", "action_id": "stabilize_country"}
+    if is_tribe and legitimacy < 82.0 and not has_strengthen:
+        primary_criteria["strengthen_government"] = (
+            f"Assign cabinet to strengthen_government (+0.10/mo tribal_cohesion/legitimacy; current={legitimacy:.1f}; "
+            "HIGHEST PRIORITY when Tribe and legitimacy < 82 so tribal_to_monarchy can unlock)."
+        )
+        primary_map["strengthen_government"] = {"type": "assign_cabinet", "action_id": "strengthen_government"}
+    if is_tribe and aggressive and aristo_pushes < 6:
         primary_criteria["push_aristocracy"] = (
-            "Push societal value aristocracy_vs_plutocracy by -5 toward -25 (unlocks tribal_to_monarchy state reform)."
+            f"Push societal value aristocracy_vs_plutocracy by -5 toward -25 (pushes_done={aristo_pushes}/6; unlocks tribal_to_monarchy)."
         )
         primary_map["push_aristocracy"] = {
             "type": "change_societal_value",
             "value_type": "aristocracy_vs_plutocracy",
             "delta": -5.0,
         }
+    if is_tribe and aggressive and centr_pushes < 6:
         primary_criteria["push_centralization"] = (
-            "Push societal value centralization_vs_decentralization by -5 toward < 0 (unlocks tribal_to_monarchy state reform)."
+            f"Push societal value centralization_vs_decentralization by -5 toward < 0 (pushes_done={centr_pushes}/6; unlocks tribal_to_monarchy)."
         )
         primary_map["push_centralization"] = {
             "type": "change_societal_value",
@@ -166,6 +182,8 @@ def _build_decision_questions(context: dict[str, Any]) -> tuple[dict[str, Any], 
     if phase != "DOMESTIC" and not wars and gold >= war_min_gold:
         for c in nbrs[:4]:
             tag = str(c.get("tag") or "").upper()
+            if is_tribe and in_confederation and tag in ("GYO", "ONY"):
+                continue
             their_pwr = _parse_num(c.get("levy_power")) + _parse_num(c.get("army_size"))
             if tag and their_pwr > 0.0 and our_pwr >= their_pwr * war_ratio:
                 k = f"declare_war:{tag}"
@@ -208,10 +226,10 @@ def _build_decision_questions(context: dict[str, Any]) -> tuple[dict[str, Any], 
             "instructions": (
                 f"You are commanding ONO in EU5 (phase={phase}, focus={focus or 'balanced'}). "
                 + (
-                    "AGGRESSIVE STATE-BUILDING MODE: aggressively push aristocracy_vs_plutocracy < -25 and "
-                    "centralization_vs_decentralization < 0 to reform Tribe -> Monarchy, keep stability > 0, "
-                    "urbanize, build roads, colonize frontiers, fabricate CBs and attack weaker Haudenosaunee neighbors "
-                    "to form IRO_f (Iroquois Confederacy Kingdom) as fast as possible."
+                    "AGGRESSIVE STATE-BUILDING MODE: "
+                    "(1) When Tribe and legitimacy/tribal_cohesion < 82, prioritize strengthen_government + keeping stability > 15 so tribal_to_monarchy fires (confederation blocks attacking GYO/ONY until Monarchy reform!). "
+                    "(2) Accumulate treasury (hold_and_save) when gold < 80g instead of spamming redundant actions. "
+                    "(3) Once Monarchy (out of confederation), aggressively colonize, build roads, and conquer GYO/ONY to form IRO_f."
                     if aggressive
                     else "Follow strict two-stage grand strategy: in DOMESTIC secure stability>=50, estate loyalty>=50%, "
                     "positive income, levies>=0.05; in EXPAND urbanize, build roads, chain colonial charters, "
@@ -272,6 +290,8 @@ def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
         "capital_rank": ov.get("capital_rank"),
         "gov_type": ov.get("gov_type"),
         "legitimacy": ov.get("legitimacy"),
+        "state_building": context.get("state_building") or {},
+        "in_confederation": bool((context.get("state_building") or {}).get("in_confederation")),
         "research": ov.get("research_name"),
         "cabinet": [c.get("action") for c in (ov.get("cabinet") or [])],
         "estates": estates,

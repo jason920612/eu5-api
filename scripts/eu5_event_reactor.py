@@ -69,6 +69,8 @@ DOMESTIC_SYSTEMS = [
     "replacegenerals",
 ]
 EXPANSION_SYSTEMS = ["cabinetactions", "colonies", "exploration", "armybuilder", "navybuilder", "replaceadmirals"]
+CASH_DRAIN_SYSTEMS = ["subsidizebuildings", "buildings", "expandbuildings", "expandrgo", "rgo"]
+SAFE_SURPLUS_SYSTEMS = ["rgo", "buildings"]
 
 STAB_MILESTONES = [0.0, 25.0, 50.0, 55.0]
 GOLD_MILESTONES = [60.0, 100.0, 180.0, 300.0, 420.0, 1000.0]
@@ -169,15 +171,88 @@ def compute_estate_health(ov: dict[str, Any]) -> tuple[float, float, float]:
     return avg_sat, avg_tgt, tax_sum
 
 
-def force_cabinet_stabilize(reason: str) -> dict[str, Any]:
+def force_cabinet_action(action_id: str, reason: str) -> dict[str, Any]:
     return submit_action(
         "cabinet",
         {
             "type": "run_effect",
-            "script": "random_cabinet = { set_cabinet_action = { type = cabinet_action:stabilize_country } }",
+            "script": f"random_cabinet = {{ set_cabinet_action = {{ type = cabinet_action:{action_id} }} }}",
         },
         reason,
     )
+
+
+def force_cabinet_stabilize(reason: str) -> dict[str, Any]:
+    return force_cabinet_action("stabilize_country", reason)
+
+
+def is_in_confederation(strat: dict[str, Any]) -> bool:
+    for io in strat.get("international_orgs") or []:
+        name = str(io.get("name") or "")
+        if ("霍迪诺肖尼" in name) or ("Haudenosaunee" in name) or ("Confederation" in name):
+            return True
+    return False
+
+
+def ensure_reform_cabinet_and_treasury(
+    ov: dict[str, Any],
+    focus: str,
+    state_flags: dict[str, Any],
+    date: str,
+) -> list[str]:
+    acts: list[str] = []
+    if focus != "aggressive_state_building":
+        return acts
+
+    is_tribe = str(ov.get("gov_type") or "") in ("部落", "Tribe", "tribe")
+    if is_tribe and not state_flags.get("cab_auto_off"):
+        submit_action("economy", {"type": "set_automated_system", "system": "cabinetactions", "activate": False}, "Disable cabinetactions AI while reforming Tribe")
+        state_flags["cab_auto_off"] = True
+        acts.append("cab_auto:off")
+    elif (not is_tribe) and state_flags.get("cab_auto_off"):
+        submit_action("economy", {"type": "set_automated_system", "system": "cabinetactions", "activate": True}, "Re-enable cabinetactions AI after Monarchy reform")
+        state_flags["cab_auto_off"] = False
+        acts.append("cab_auto:on")
+
+    cabinet = ov.get("cabinet") or []
+    coh = parse_num(ov.get("legitimacy") or ov.get("tribal_cohesion"))
+    stab = parse_num(ov.get("stability"))
+    has_strengthen = any(("强化政府" in str(c.get("action") or "")) or ("Strengthen" in str(c.get("action") or "")) for c in cabinet)
+    has_stab = any(("稳定" in str(c.get("action") or "")) or ("Stabilize" in str(c.get("action") or "")) for c in cabinet)
+    empty_exists = any(not c.get("action") for c in cabinet)
+
+    if is_tribe and coh < 82.0 and not has_strengthen:
+        if empty_exists:
+            res = submit_action("cabinet", {"type": "assign_cabinet", "action_id": "strengthen_government"}, f"Assign strengthen_government for monarchy reform {date}")
+            if res.get("status") == "executed_acked":
+                acts.append("cabinet:strengthen_government")
+        else:
+            res = force_cabinet_action("strengthen_government", f"Lock strengthen_government for monarchy reform {date}")
+            if res.get("status") == "executed_acked":
+                acts.append("cabinet:force_strengthen_government")
+    elif stab < 20.0 and not has_stab:
+        if empty_exists:
+            res = submit_action("cabinet", {"type": "assign_cabinet", "action_id": "stabilize_country"}, f"Keep stability above floor {date}")
+            if res.get("status") == "executed_acked":
+                acts.append("cabinet:stabilize_country")
+        elif stab < 12.0:
+            res = force_cabinet_action("stabilize_country", f"Emergency stability floor {date}")
+            if res.get("status") == "executed_acked":
+                acts.append("cabinet:force_stabilize")
+
+    gold = parse_num(ov.get("gold"))
+    if gold < 120.0 and not state_flags.get("cash_saver_on"):
+        for sys_name in CASH_DRAIN_SYSTEMS:
+            submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": False}, f"Treasury saver OFF {sys_name}")
+        state_flags["cash_saver_on"] = True
+        acts.append("treasury:saver_on")
+    elif gold >= 180.0 and state_flags.get("cash_saver_on"):
+        for sys_name in SAFE_SURPLUS_SYSTEMS:
+            submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": True}, f"Treasury surplus ON {sys_name}")
+        state_flags["cash_saver_on"] = False
+        acts.append("treasury:saver_off")
+
+    return acts
 
 
 def ensure_cabinet_for_stability(ov: dict[str, Any], stab: float, reason: str) -> list[str]:
@@ -318,10 +393,12 @@ def build_brain_context(
     uncol_provs: list[str],
     road_cands: list[str],
     recent_actions: list[str],
+    state_building: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "trigger_event": trigger_event,
         "phase": phase,
+        "state_building": state_building or {},
         "directive": {
             "focus": directive.get("focus"),
             "target_country": directive.get("target_country"),
@@ -375,6 +452,7 @@ def execute_brain_action(
     built_roads: set[tuple[str, str]],
     cb_targets: set[str],
     spy_count: dict[str, int],
+    state_flags: dict[str, Any] | None = None,
 ) -> str | None:
     t = str(act.get("type") or "")
     if t == "assign_cabinet":
@@ -384,11 +462,19 @@ def execute_brain_action(
             ("稳定" in str(slot.get("action") or "")) or ("Stabilize" in str(slot.get("action") or ""))
             for slot in cabinet
         )
-        if act.get("action_id") == "stabilize_country" and all_occupied and not has_stab:
-            res = force_cabinet_stabilize("Gemini brain force stabilize occupied cabinet")
+        has_strengthen = any(
+            ("强化政府" in str(slot.get("action") or "")) or ("Strengthen" in str(slot.get("action") or ""))
+            for slot in cabinet
+        )
+        aid = str(act.get("action_id") or "")
+        if aid == "stabilize_country" and all_occupied and not has_stab:
+            res = force_cabinet_action("stabilize_country", "Gemini brain force stabilize occupied cabinet")
             return f"cab:force_stabilize={res.get('status')}"
+        if aid == "strengthen_government" and all_occupied and not has_strengthen:
+            res = force_cabinet_action("strengthen_government", "Gemini brain force strengthen_government occupied cabinet")
+            return f"cab:force_strengthen_government={res.get('status')}"
         res = submit_action("cabinet", act, "Gemini brain cabinet action")
-        return f"cab:{act.get('action_id')}={res.get('status')}"
+        return f"cab:{aid}={res.get('status')}"
     if t == "set_automated_system":
         res = submit_action("economy", act, "Gemini brain automated system")
         return f"auto:{act.get('system')}={act.get('activate')}({res.get('status')})"
@@ -443,6 +529,12 @@ def execute_brain_action(
         return f"peace:{sc}"
     if t == "change_societal_value":
         res = submit_action("laws", act, "Gemini brain societal value")
+        if res.get("status") == "executed_acked" and state_flags is not None:
+            vt = str(act.get("value_type") or "")
+            if vt == "aristocracy_vs_plutocracy":
+                state_flags["aristo_pushes"] = int(state_flags.get("aristo_pushes") or 0) + 1
+            elif vt == "centralization_vs_decentralization":
+                state_flags["centr_pushes"] = int(state_flags.get("centr_pushes") or 0) + 1
         return f"sv:{act.get('value_type')}({res.get('status')})"
     return None
 
@@ -465,14 +557,14 @@ def try_state_building_step(
         eb = error_log_lines()
         sv_script = (
             "if = { limit = { government_type = government_type:tribe societal_value:aristocracy_vs_plutocracy >= -25 } "
-            "change_societal_value = { type = aristocracy_vs_plutocracy value = -5 } } "
+            "change_societal_value = { type = aristocracy_vs_plutocracy value = -10 } } "
             "if = { limit = { government_type = government_type:tribe societal_value:centralization_vs_decentralization >= 0 } "
-            "change_societal_value = { type = centralization_vs_decentralization value = -5 } } "
+            "change_societal_value = { type = centralization_vs_decentralization value = -10 } } "
             "if = { limit = { government_type = government_type:tribe at_war = no "
             "has_any_active_disaster = no is_during_bankruptcy = no "
             "societal_value:aristocracy_vs_plutocracy < -25 "
             "societal_value:centralization_vs_decentralization < 0 "
-            "legitimacy > 80 stability > 0 NOT = { exists = union } } "
+            "government_power > 80 stability > 10 NOT = { exists = union } } "
             "change_government_type = government_type:monarchy "
             "add_estate_satisfaction = { type = estate_type:nobles_estate value = estate_satisfaction_extreme_bonus } }"
         )
@@ -482,6 +574,8 @@ def try_state_building_step(
             state_flags["monarchy_script_disabled"] = True
             acts.append(f"state_build:monarchy_disabled(+{ed}e)")
         elif res.get("status") == "executed_acked":
+            state_flags["aristo_pushes"] = int(state_flags.get("aristo_pushes") or 0) + 1
+            state_flags["centr_pushes"] = int(state_flags.get("centr_pushes") or 0) + 1
             acts.append(f"state_build:push_monarchy(+{ed}e)")
 
     if tag != "IRO" and not state_flags.get("form_script_disabled"):
@@ -525,10 +619,13 @@ def deterministic_expand_step(
     last_peace_month: int,
     monthly_count: int,
     skip_primary_spend: bool = False,
+    state_flags: dict[str, Any] | None = None,
 ) -> tuple[list[str], int]:
     acts: list[str] = []
     focus = str(directive.get("focus") or "").lower()
     aggressive = focus == "aggressive_state_building"
+    is_tribe = str(ov.get("gov_type") or "") in ("部落", "Tribe", "tribe")
+    in_confed = is_in_confederation(strat)
     gold = parse_num(ov.get("gold"))
     pop = parse_num(ov.get("pop"))
     cap_tag = str(ov.get("capital_tag") or "")
@@ -618,8 +715,38 @@ def deterministic_expand_step(
                         acts.append(f"cb:{wt}")
                 our_pwr = parse_num(ov.get("levy_power")) + parse_num(ov.get("army_size"))
                 their_pwr = parse_num(target_c.get("levy_power")) + parse_num(target_c.get("army_size"))
+                confed_blocks_war = is_tribe and in_confed and wt in ("GYO", "ONY")
+                # Post-Monarchy war-chest boost via estate loan when ready to conquer
+                if (
+                    aggressive
+                    and (not is_tribe)
+                    and wt in cb_targets
+                    and their_pwr > 0.0
+                    and our_pwr >= their_pwr * 1.10
+                    and gold < 80.0
+                    and state_flags is not None
+                    and monthly_count >= int(state_flags.get("last_loan_month", -99)) + 60
+                ):
+                    est_gold = sum(
+                        parse_num(e.get("gold"))
+                        for e in (ov.get("estates") or [])
+                        if str(e.get("name") or "") not in ("王室", "Crown")
+                    )
+                    if est_gold >= 200.0:
+                        lres_loan = submit_action(
+                            "economy",
+                            {"type": "take_estate_loan", "amount": 80.0, "interest": 0.05, "months": 60},
+                            f"War-chest loan for conquest of {wt}",
+                        )
+                        state_flags["last_loan_month"] = monthly_count
+                        if lres_loan.get("status") == "executed_acked":
+                            acts.append("loan:war_chest_80g")
+                            osc_l, new_ov_l = api("GET", "/api/v1/live/overview")
+                            if osc_l == 200:
+                                gold = parse_num(new_ov_l.get("gold"))
                 if (
                     (not skip_primary_spend)
+                    and (not confed_blocks_war)
                     and directive.get("auto_war")
                     and wt in cb_targets
                     and gold >= war_min_gold
@@ -664,9 +791,11 @@ def run_reactor(
 
     submit_action("script", {"type": "set_auto_event", "enabled": True}, "Enable 4-window auto-event")
     for sys_name in DOMESTIC_SYSTEMS:
-        submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": True}, f"Enable {sys_name}")
+        want_on = not (focus == "aggressive_state_building" and sys_name == "subsidizebuildings")
+        submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": want_on}, f"Set {sys_name}={want_on}")
     for sys_name in EXPANSION_SYSTEMS:
-        submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": not in_domestic}, f"Set {sys_name}={not in_domestic}")
+        want_on = (not in_domestic) and not (focus == "aggressive_state_building" and sys_name == "cabinetactions")
+        submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": want_on}, f"Set {sys_name}={want_on}")
 
     last_err = error_log_lines()
     monthly_count = 0
@@ -680,7 +809,13 @@ def run_reactor(
     built_roads: set[tuple[str, str]] = set()
     spy_count: dict[str, int] = {}
     cb_targets: set[str] = set()
-    state_flags: dict[str, Any] = {}
+    state_flags: dict[str, Any] = {
+        "cab_auto_off": focus == "aggressive_state_building",
+        "cash_saver_on": False,
+        "aristo_pushes": 0,
+        "centr_pushes": 0,
+        "last_loan_month": -99,
+    }
     recent_actions: list[str] = []
     cached_ov: dict[str, Any] = {}
     cached_locs: list[dict[str, Any]] = []
@@ -783,12 +918,21 @@ def run_reactor(
                     nt = str(nl.get("tag") or "")
                     if nl.get("owner_tag") == my_tag and nt and (cap_tag, nt) not in built_roads and (nt, cap_tag) not in built_roads:
                         road_cands.append(nt)
-        ctx = build_brain_context(trigger_event, phase_lbl, directive, cached_ov, cached_locs, cached_strat, uncol, road_cands, recent_actions)
+        sb_summary = {
+            "aristo_pushes": int(state_flags.get("aristo_pushes") or 0),
+            "centr_pushes": int(state_flags.get("centr_pushes") or 0),
+            "in_confederation": is_in_confederation(cached_strat),
+            "cash_saver_on": bool(state_flags.get("cash_saver_on")),
+        }
+        ctx = build_brain_context(
+            trigger_event, phase_lbl, directive, cached_ov, cached_locs, cached_strat,
+            uncol, road_cands, recent_actions, state_building=sb_summary,
+        )
         try:
             dec = decide_with_gemini(ctx, model=gemini_model, timeout=15.0)
             exec_acts: list[str] = []
             for a in dec.get("actions") or []:
-                res_lbl = execute_brain_action(a, cached_ov, tried_provs, built_roads, cb_targets, spy_count)
+                res_lbl = execute_brain_action(a, cached_ov, tried_provs, built_roads, cb_targets, spy_count, state_flags=state_flags)
                 if res_lbl:
                     exec_acts.append(res_lbl)
             print(
@@ -961,7 +1105,7 @@ def run_reactor(
                     inline_empty = (parse_num(p.get("gold")) == 0.0 and parse_num(p.get("locs")) == 0.0)
                     need_refresh = (
                         monthly_count == 1
-                        or (inline_empty and monthly_count % 6 == 0)
+                        or (inline_empty and monthly_count % 3 == 0)
                         or (monthly_count % 12 == 0)
                     )
                     if need_refresh or not cached_ov:
@@ -1006,6 +1150,10 @@ def run_reactor(
                     if need_refresh and in_domestic:
                         acts.extend(ensure_cabinet_for_stability(cached_ov, stab, f"Stability lock check {date}"))
                         acts.append(f"est:{avg_sat*100:.0f}%/{avg_tgt*100:.0f}%")
+
+                    # Aggressive state-building: lock reform cabinet + treasury war-chest saver
+                    if need_refresh and focus == "aggressive_state_building" and cached_ov:
+                        acts.extend(ensure_reform_cabinet_and_treasury(cached_ov, focus, state_flags, date))
 
                     # Stage A -> B Gate (DOMESTIC -> EXPAND)
                     stab_ok = (stab >= 50.0) or (stab >= 48.0 and gold >= 400.0)
@@ -1070,6 +1218,7 @@ def run_reactor(
                             tried_provs, built_roads, spy_count, cb_targets,
                             last_peace_month, monthly_count,
                             skip_primary_spend=brain_spent_primary,
+                            state_flags=state_flags,
                         )
                         acts.extend(d_acts)
 
