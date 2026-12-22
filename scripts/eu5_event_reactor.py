@@ -401,21 +401,66 @@ def execute_brain_action(
                     return f"FLIP_GOV:{gov}->{new_gov}", milestone
         return f"reform_monarchy:{res.get('status')}(+{ed}e)", ""
 
-    if t == "form_iroquois":
+    if t == "construct_building":
+        eb = error_log_lines()
+        res = submit_action("buildings", act, f"Model build {act.get('building_type')} in {act.get('location')}")
+        ed = error_log_lines() - eb
+        return f"build:{act.get('location')}/{act.get('building_type')}({res.get('status')},+{ed}e)", ""
+
+    if t == "add_reform":
+        eb = error_log_lines()
+        res = submit_action("laws", act, f"Model reform {act.get('reform')}")
+        ed = error_log_lines() - eb
+        return f"reform:{act.get('reform')}({res.get('status')},+{ed}e)", ""
+
+    if t == "grant_estate_privilege":
+        eb = error_log_lines()
+        res = submit_action("estates", act, f"Model privilege {act.get('privilege')}")
+        ed = error_log_lines() - eb
+        return f"priv:{act.get('privilege')}({res.get('status')},+{ed}e)", ""
+
+    if t == "enact_policy":
+        eb = error_log_lines()
+        res = submit_action("laws", act, f"Model policy {act.get('policy')}")
+        ed = error_log_lines() - eb
+        return f"policy:{act.get('policy')}({res.get('status')},+{ed}e)", ""
+
+    if t == "create_relation":
+        eb = error_log_lines()
+        res = submit_action("diplomacy", act, f"Model relation {act.get('relation_type')} with {act.get('target')}")
+        ed = error_log_lines() - eb
+        return f"rel:{act.get('target')}/{act.get('relation_type')}({res.get('status')},+{ed}e)", ""
+
+    if t == "create_market":
+        eb = error_log_lines()
+        res = submit_action("economy", act, f"Model create market in {act.get('location')}")
+        ed = error_log_lines() - eb
+        return f"market:{act.get('location')}({res.get('status')},+{ed}e)", ""
+
+    if t == "white_peace":
+        eb = error_log_lines()
+        res = submit_action("military", act, f"Model white peace with {act.get('target')}")
+        ed = error_log_lines() - eb
+        return f"wpeace:{act.get('target')}({res.get('status')},+{ed}e)", ""
+
+    if t in ("form_country", "form_iroquois"):
+        fid = re.sub(r"[^A-Za-z0-9_]", "", str(act.get("formable") or "IRO_f"))
+        if not fid:
+            return None, ""
         old_tag = str(ov.get("tag") or "ONO").upper()
         eb = error_log_lines()
-        form_script = "if = { limit = { can_form = formable_country:IRO_f } form_country = formable_country:IRO_f }"
-        res = submit_action("script", {"type": "run_effect", "script": form_script}, "Model form_iroquois")
+        form_script = f"if = {{ limit = {{ can_form = formable_country:{fid} }} form_country = formable_country:{fid} }}"
+        res = submit_action("script", {"type": "run_effect", "script": form_script}, f"Model form_country {fid}")
         ed = error_log_lines() - eb
         milestone = ""
         if res.get("status") == "executed_acked" and ed <= 10:
             osc, new_ov = api("GET", "/api/v1/live/overview")
             if osc == 200:
                 new_tag = str(new_ov.get("tag") or "").upper()
-                if old_tag != "IRO" and new_tag == "IRO":
-                    milestone = f"eu5_iro_formed_{year}"
-                    return f"FORM_COUNTRY:{old_tag}->IRO", milestone
-        return f"form_iro:{res.get('status')}(+{ed}e)", ""
+                if new_tag and new_tag != old_tag:
+                    milestone = f"eu5_{new_tag.lower()}_formed_{year}"
+                    return f"FORM_COUNTRY:{old_tag}->{new_tag}", milestone
+        return f"form:{fid}({res.get('status')},+{ed}e)", ""
 
     if t == "take_estate_loan":
         res = submit_action("economy", act, "Model estate loan")
@@ -568,8 +613,8 @@ def run_reactor(
 
     brain_label = gemini_model if use_gemini else "disabled"
     print(
-        f"[REACTOR START] mode={mode} pure_model=True threshold=0.50 brain={brain_label} "
-        f"brain_every={brain_every_months}m heartbeat={heartbeat_sec:.0f}s save_every={save_every}y "
+        f"[REACTOR START] mode={mode} pure_model=True selection=argmax_choice+50pct_noul dynamic_candidates=True "
+        f"brain={brain_label} brain_every={brain_every_months}m heartbeat={heartbeat_sec:.0f}s save_every={save_every}y "
         f"err={last_err} dbg={debug_log_bytes()}B",
         flush=True,
     )

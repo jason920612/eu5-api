@@ -1,13 +1,15 @@
-"""Google Gemini Decision 2 Strategic Engine for EU5 via OpenRouter Decisions API.
+"""Two-Stage Dynamic Model Decision Engine for EU5 (OpenRouter).
 
-Pure model-driven architecture: ZERO hardcoded strategy thresholds or overrides.
-Every legal game action is exposed with rich factual context; any `choice` or `noul`
-toggle whose calibrated probability is >= DECISION_THRESHOLD (0.50) executes.
-
-Uses OpenRouter's dedicated Decisions API (`POST /api/v1/decisions`) with
-`google/gemini-decision-2` (~400-650ms latency, 0 output tokens, ~$0.00015/call).
-Emergency fallback to `google/gemini-4-hydrogen` via chat completions only if
-`/api/v1/decisions` fails transiently.
+- ZERO hardcoded strategy menus or candidate thresholds.
+- Stage 1 (Dynamic Candidate Proposer: `google/gemini-4-hydrogen` via chat completions):
+  Reads live EU5 state + real reflected EU5 entity catalogs from `eu5-api` and dynamically
+  proposes concrete `primary_candidates` (4-7) and `secondary_candidates` (2-5) tailored
+  to the current moment (always paired with `hold` / `none`).
+- Stage 2 (Probability Arbiter: `google/gemini-decision-2` via `/api/v1/decisions`):
+  Scores the dynamic candidates and binary automation toggles.
+  * Multi-option `choice` (`primary_action`, `secondary_action`): ARGMAX (highest probability wins,
+    no 50% cutoff; executes nothing only if winner is `hold` / `none`).
+  * Binary `noul` toggles (`save_treasury`, `enable_expansion_automation`): >= 0.50.
 
 NEVER prints, logs, or embeds API key values.
 
@@ -31,16 +33,42 @@ from typing import Any
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 DEFAULT_MODEL = "google/gemini-decision-2"
-FALLBACK_CHAT_MODEL = "google/gemini-4-hydrogen"
+PROPOSER_MODEL = "google/gemini-4-hydrogen"
 DECISIONS_URL = "https://openrouter.ai/api/v1/decisions"
 CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
-DECISION_THRESHOLD = 0.50
+BINARY_THRESHOLD = 0.50
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 LOCAL_KEY_POINTER = REPO_ROOT / "data" / "local_key_path.txt"
 DEFAULT_KEY_FILE = REPO_ROOT / "openrouter_key.txt"
 DECISION_LOG = REPO_ROOT / "data" / "ono_brain_decisions.jsonl"
 EU5_API_BASE = os.environ.get("EU5_API_BASE", "http://127.0.0.1:7555")
+
+_CATALOG_CACHE: dict[str, Any] | None = None
+
+SUPPORTED_ACTION_SCHEMAS = {
+    "assign_cabinet": {"action_id": "id from cabinet_actions", "target_location": "optional location tag"},
+    "construct_building": {"location": "owned location tag", "building_type": "id from building_types"},
+    "construct_road": {"from": "owned location tag", "to": "owned neighbor tag", "road_type": "id from road_types"},
+    "upgrade_location_rank": {"location": "owned location tag", "rank": "id from location_ranks"},
+    "create_colonial_charter": {"province_definition": "tag from uncolonized_neighbor_provinces"},
+    "take_estate_loan": {"amount": "optional number (e.g. 80)", "interest": "optional (e.g. 0.05)", "months": "optional int (e.g. 60)"},
+    "declare_war": {"target": "neighbor country tag", "cb": "id from casus_belli"},
+    "raise_all_levies": {"unit_type": "'army' or 'navy'"},
+    "peace_suggest_and_send": {},
+    "white_peace": {"target": "country tag at war"},
+    "add_spy_network": {"target": "country tag", "value": "optional number (e.g. 10)"},
+    "add_casus_belli": {"target": "country tag", "cb": "id from casus_belli"},
+    "add_rival": {"target": "country tag"},
+    "create_relation": {"target": "country tag", "relation_type": "relation id (e.g. alliance, royal_marriage, military_access)"},
+    "change_societal_value": {"value_type": "id from societal_values", "delta": "number in [-100, 100]"},
+    "add_reform": {"reform": "id from government_reforms"},
+    "grant_estate_privilege": {"privilege": "id from estate_privileges"},
+    "enact_policy": {"policy": "policy id"},
+    "create_market": {"location": "owned location tag"},
+    "reform_to_monarchy": {},
+    "form_country": {"formable": "id from formable_countries"},
+}
 
 
 def _parse_num(v: Any) -> float:
@@ -92,196 +120,204 @@ def load_openrouter_key() -> str:
     )
 
 
-def _build_decision_questions(
-    context: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Expose every legal game action & toggle with factual context; zero hardcoded strategy rules."""
-    directive = context.get("directive") or {}
-    focus = str(directive.get("focus") or "balanced")
-    target_country = str(directive.get("target_country") or "").strip().upper()
-    ov = context.get("overview") or {}
-    my_tag = str(ov.get("tag") or "ONO").upper()
-    gold = _parse_num(ov.get("gold"))
-    stab = _parse_num(ov.get("stab"))
-    legitimacy = _parse_num(ov.get("legitimacy") or ov.get("coh"))
-    our_pwr = _parse_num(ov.get("levy_power")) + _parse_num(ov.get("army_size"))
-    army_size = _parse_num(ov.get("army_size"))
-    wars = ov.get("active_wars") or []
-    charters = ov.get("colonial_charters") or []
-    cap_tag = str(ov.get("capital_tag") or "").strip()
-    cap_rank = str(ov.get("capital_rank") or "").strip()
-    gov_type = str(ov.get("gov_type") or "").strip()
-    is_tribe = gov_type in ("部落", "Tribe", "tribe")
-    sb_state = context.get("state_building") or {}
-    in_confederation = bool(sb_state.get("in_confederation"))
-    aristo_pushes = int(sb_state.get("aristo_pushes") or 0)
-    centr_pushes = int(sb_state.get("centr_pushes") or 0)
-    est_gold = sum(
-        _parse_num(e.get("gold"))
-        for e in (ov.get("estates") or [])
-        if str(e.get("name") or "") not in ("王室", "Crown")
-    )
-    uncol_provs = list(context.get("uncolonized_neighbor_provinces") or [])
-    road_cands = list(context.get("owned_road_candidates") or [])
-    nbrs = list(context.get("neighbor_countries") or [])
+def _fetch_json(url: str, timeout: float = 8.0) -> Any:
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
-    primary_criteria: dict[str, str] = {
-        "hold": "Take no manual primary action this cycle; let EU5 native systems run.",
-        "stabilize_cabinet": f"Assign a cabinet slot to stabilize_country (current stability={stab:.1f}).",
-        "strengthen_government": f"Assign a cabinet slot to strengthen_government (+0.10/mo legitimacy/tribal_cohesion; current={legitimacy:.1f}).",
-    }
-    primary_map: dict[str, dict[str, Any]] = {
-        "stabilize_cabinet": {"type": "assign_cabinet", "action_id": "stabilize_country"},
-        "strengthen_government": {"type": "assign_cabinet", "action_id": "strengthen_government"},
-    }
 
-    if cap_tag:
-        primary_criteria["develop_capital"] = f"Assign a cabinet slot to develop_province on capital {cap_tag} (boosts dev/tax/growth)."
-        primary_map["develop_capital"] = {"type": "assign_cabinet", "action_id": "develop_province", "target_location": cap_tag}
+def _load_dynamic_eu5_catalog(force_refresh: bool = False) -> dict[str, Any]:
+    """Fetch real reflected EU5 entity IDs from live `eu5-api` knowledge endpoints."""
+    global _CATALOG_CACHE
+    if _CATALOG_CACHE is not None and not force_refresh:
+        return _CATALOG_CACHE
 
-    if is_tribe:
-        primary_criteria["push_aristocracy"] = (
-            f"Shift societal value aristocracy_vs_plutocracy by -10 toward < -25 "
-            f"(needed for tribal_to_monarchy; pushes_so_far={aristo_pushes})."
-        )
-        primary_map["push_aristocracy"] = {
-            "type": "change_societal_value",
-            "value_type": "aristocracy_vs_plutocracy",
-            "delta": -10.0,
-        }
-        primary_criteria["push_centralization"] = (
-            f"Shift societal value centralization_vs_decentralization by -10 toward < 0 "
-            f"(needed for tribal_to_monarchy; pushes_so_far={centr_pushes})."
-        )
-        primary_map["push_centralization"] = {
-            "type": "change_societal_value",
-            "value_type": "centralization_vs_decentralization",
-            "delta": -10.0,
-        }
-        primary_criteria["reform_to_monarchy"] = (
-            f"Execute guarded tribal_to_monarchy reform if all vanilla requirements pass "
-            f"(current gov={gov_type}, legitimacy={legitimacy:.1f}, stability={stab:.1f})."
-        )
-        primary_map["reform_to_monarchy"] = {"type": "reform_to_monarchy"}
+    cat: dict[str, Any] = {}
+    try:
+        cab_raw = _fetch_json(f"{EU5_API_BASE}/api/v1/knowledge/actions-catalog?kind=cabinet_actions&limit=120")
+        if isinstance(cab_raw, list):
+            cabs = [
+                {"id": x["id"], "name": x.get("name_en") or x["id"], "triggers": int(x.get("select_trigger_count") or 0)}
+                for x in cab_raw
+                if isinstance(x, dict) and x.get("id") and ((not x.get("has_potential")) or int(x.get("select_trigger_count") or 0) <= 1)
+            ]
+            cat["cabinet_actions"] = cabs[:35]
+    except Exception:
+        cat["cabinet_actions"] = []
 
-    if my_tag != "IRO":
-        primary_criteria["form_iroquois"] = (
-            "Execute guarded form_country = IRO_f (Iroquois Confederacy Kingdom) if can_form passes "
-            "(requires >=80% of the 5 core Haudenosaunee provinces)."
-        )
-        primary_map["form_iroquois"] = {"type": "form_iroquois"}
+    try:
+        bld_raw = _fetch_json(f"{EU5_API_BASE}/api/v1/knowledge/actions-catalog?kind=building_types&limit=200")
+        if isinstance(bld_raw, list):
+            blds = [
+                {"id": x["id"], "name": x.get("name_en") or x["id"]}
+                for x in bld_raw
+                if isinstance(x, dict)
+                and x.get("id")
+                and str(x.get("source_file") or "") not in (
+                    "in_game/common/building_types/event_only_buildings.txt",
+                    "in_game/common/building_types/unique_buildings.txt",
+                )
+            ]
+            cat["building_types"] = blds[:45]
+    except Exception:
+        cat["building_types"] = []
 
-    if cap_tag and cap_rank in ("乡村", "Rural Settlement"):
-        primary_criteria[f"upgrade_town:{cap_tag}"] = (
-            f"Upgrade capital {cap_tag} from Rural Settlement to Town (typical cost ~400g; current gold={gold:.2f})."
-        )
-        primary_map[f"upgrade_town:{cap_tag}"] = {"type": "upgrade_location_rank", "location": cap_tag, "rank": "town"}
-    elif cap_tag and cap_rank in ("城镇", "Town"):
-        primary_criteria[f"upgrade_city:{cap_tag}"] = (
-            f"Upgrade capital {cap_tag} from Town to City (typical cost ~1000g; current gold={gold:.2f})."
-        )
-        primary_map[f"upgrade_city:{cap_tag}"] = {"type": "upgrade_location_rank", "location": cap_tag, "rank": "city"}
+    for category, limit in (
+        ("road_types", 10),
+        ("location_ranks", 10),
+        ("societal_values", 25),
+        ("casus_belli", 40),
+        ("government_reforms", 30),
+        ("estate_privileges", 30),
+        ("formable_countries", 40),
+    ):
+        try:
+            raw = _fetch_json(f"{EU5_API_BASE}/api/v1/knowledge/search?category={category}&limit={limit}")
+            if isinstance(raw, list):
+                cat[category] = [
+                    {"id": x["id"], "name": x.get("name_en") or x["id"]}
+                    for x in raw
+                    if isinstance(x, dict) and x.get("id")
+                ]
+        except Exception:
+            cat[category] = []
 
-    if cap_tag:
-        for nt in road_cands[:3]:
-            k = f"build_road:{cap_tag}->{nt}"
-            primary_criteria[k] = f"Construct gravel road between {cap_tag} and owned neighbor {nt} (typical cost ~145g; current gold={gold:.2f})."
-            primary_map[k] = {"type": "construct_road", "from": cap_tag, "to": nt, "road_type": "gravel_road"}
+    # Supplement formable countries search so regional tags like IRO_f are visible to the proposer
+    seen_f = {x["id"] for x in cat.get("formable_countries") or []}
+    for q in ("IRO", "hauden", "amer"):
+        try:
+            extra = _fetch_json(f"{EU5_API_BASE}/api/v1/knowledge/search?category=formable_countries&q={q}&limit=10")
+            if isinstance(extra, list):
+                for x in extra:
+                    if isinstance(x, dict) and x.get("id") and x["id"] not in seen_f:
+                        seen_f.add(x["id"])
+                        cat.setdefault("formable_countries", []).append(
+                            {"id": x["id"], "name": x.get("name_en") or x["id"]}
+                        )
+        except Exception:
+            pass
 
-    if not charters:
-        for pd in uncol_provs[:4]:
-            k = f"colonize:{pd}"
-            primary_criteria[k] = f"Launch colonial charter in uncolonized neighbor province {pd} (current gold={gold:.2f})."
-            primary_map[k] = {"type": "create_colonial_charter", "province_definition": pd}
+    _CATALOG_CACHE = cat
+    return cat
 
-    if est_gold > 0.0:
-        primary_criteria["take_estate_loan"] = (
-            f"Borrow 80g estate loan at 5% interest for 60 months (current gold={gold:.2f}, total estate gold={est_gold:.1f})."
-        )
-        primary_map["take_estate_loan"] = {"type": "take_estate_loan", "amount": 80.0, "interest": 0.05, "months": 60}
 
-    if not wars:
-        for c in nbrs[:4]:
-            tag = str(c.get("tag") or "").upper()
-            if not tag:
-                continue
-            their_pwr = _parse_num(c.get("levy_power")) + _parse_num(c.get("army_size"))
-            confed_note = " (NOTE: Tribe in Haudenosaunee confederation cannot declare war on fellow members)" if (is_tribe and in_confederation) else ""
-            k = f"declare_war:{tag}"
-            primary_criteria[k] = (
-                f"Declare conquest war on {tag} using cb_beaver_wars "
-                f"(our_pwr={our_pwr:.3f} vs their_pwr={their_pwr:.3f}, gold={gold:.2f}){confed_note}."
-            )
-            primary_map[k] = {"type": "declare_war", "target": tag, "cb": "cb_beaver_wars"}
+def _sanitize_ident(s: Any) -> str:
+    return re.sub(r"[^A-Za-z0-9_]", "", str(s or "").strip())
 
-    secondary_criteria: dict[str, str] = {
-        "none": "No secondary diplomatic or military support action needed right now.",
-    }
-    secondary_map: dict[str, dict[str, Any]] = {}
-    if wars and army_size == 0.0:
-        secondary_criteria["raise_levies"] = "Raise all army levies for the active war."
-        secondary_map["raise_levies"] = {"type": "raise_all_levies", "unit_type": "army"}
-    if wars:
-        secondary_criteria["peace_suggest"] = "Suggest and send a peace treaty for the active war."
-        secondary_map["peace_suggest"] = {"type": "peace_suggest_and_send"}
-    for c in nbrs[:3]:
-        tag = str(c.get("tag") or "").upper()
-        if not tag:
-            continue
-        secondary_criteria[f"spy:{tag}"] = f"Build +10 spy network on neighbor {tag}."
-        secondary_map[f"spy:{tag}"] = {"type": "add_spy_network", "target": tag, "value": 10.0}
-        secondary_criteria[f"cb:{tag}"] = f"Fabricate cb_beaver_wars casus belli against neighbor {tag}."
-        secondary_map[f"cb:{tag}"] = {"type": "add_casus_belli", "target": tag, "cb": "cb_beaver_wars"}
-    for c in nbrs[:2]:
-        tag = str(c.get("tag") or "").upper()
-        if not tag:
-            continue
-        secondary_criteria[f"rival:{tag}"] = f"Declare neighbor {tag} as rival."
-        secondary_map[f"rival:{tag}"] = {"type": "add_rival", "target": tag}
 
-    target_clause = f" Preferred conquest target from user directive: {target_country}." if target_country else ""
-    questions: dict[str, Any] = {
-        "primary_action": {
-            "type": "choice",
-            "instructions": (
-                f"You are commanding {my_tag} in EU5 with full autonomy (user focus={focus}).{target_clause} "
-                "Evaluate the full factual state (treasury, income, estate cash, stability, legitimacy, government type, "
-                "confederation membership, cabinet, and neighbor strength). Choose the single best legal primary action. "
-                "Any option or toggle you score >= 50% probability will be executed directly."
-            ),
-            "criteria": primary_criteria,
-        },
-        "secondary_action": {
-            "type": "choice",
-            "instructions": "Choose the single best optional secondary diplomatic/military action (or 'none'). Executed iff probability >= 50%.",
-            "criteria": secondary_criteria,
-        },
-        "save_treasury": {
-            "type": "noul",
-            "instructions": (
-                "Should automated building/RGO/subsidy spending be paused right now to accumulate treasury gold "
-                "for roads, urbanization, colonization, or war? (True if probability >= 50%.)"
-            ),
-        },
-        "enable_expansion_automation": {
-            "type": "noul",
-            "instructions": (
-                "Should EU5 native expansion automation (colonies, exploration, army/navy builder, cabinet actions) "
-                "be enabled right now? (True if probability >= 50%.)"
-            ),
-        },
-        "crisis_level": {
-            "type": "score",
-            "instructions": "Assess current national crisis severity.",
-            "criteria": [
-                "0: Calm growth",
-                "1: Minor dip",
-                "2: Active war or low stability",
-                "3: Severe emergency",
-            ],
-        },
-    }
-    return questions, primary_map, secondary_map
+def _sanitize_key(s: Any, fallback: str) -> str:
+    k = re.sub(r"[^A-Za-z0-9_:\->]", "_", str(s or "").strip()).strip("_")
+    return k[:48] if k else fallback
+
+
+def _validate_proposed_action(act: Any) -> dict[str, Any] | None:
+    """Pure structural validation of a model-proposed ActionKind dict."""
+    if not isinstance(act, dict):
+        return None
+    t = str(act.get("type") or "").strip()
+    if t not in SUPPORTED_ACTION_SCHEMAS:
+        return None
+
+    if t == "assign_cabinet":
+        aid = _sanitize_ident(act.get("action_id"))
+        if not aid:
+            return None
+        out: dict[str, Any] = {"type": t, "action_id": aid}
+        tl = _sanitize_ident(act.get("target_location"))
+        if tl:
+            out["target_location"] = tl
+        return out
+
+    if t == "construct_building":
+        loc = _sanitize_ident(act.get("location"))
+        bt = _sanitize_ident(act.get("building_type"))
+        return {"type": t, "location": loc, "building_type": bt} if (loc and bt) else None
+
+    if t == "construct_road":
+        f = _sanitize_ident(act.get("from"))
+        to = _sanitize_ident(act.get("to"))
+        rt = _sanitize_ident(act.get("road_type") or "gravel_road")
+        return {"type": t, "from": f, "to": to, "road_type": rt} if (f and to and rt) else None
+
+    if t == "upgrade_location_rank":
+        loc = _sanitize_ident(act.get("location"))
+        rk = _sanitize_ident(act.get("rank"))
+        return {"type": t, "location": loc, "rank": rk} if (loc and rk) else None
+
+    if t == "create_colonial_charter":
+        pd = _sanitize_ident(act.get("province_definition"))
+        return {"type": t, "province_definition": pd} if pd else None
+
+    if t == "take_estate_loan":
+        out = {"type": t}
+        if act.get("amount") is not None:
+            out["amount"] = max(10.0, min(500.0, _parse_num(act.get("amount"))))
+        if act.get("interest") is not None:
+            out["interest"] = max(0.01, min(0.25, _parse_num(act.get("interest"))))
+        if act.get("months") is not None:
+            out["months"] = max(12, min(240, int(_parse_num(act.get("months")))))
+        return out
+
+    if t == "declare_war":
+        tgt = _sanitize_ident(act.get("target")).upper()
+        cb = _sanitize_ident(act.get("cb") or "cb_beaver_wars")
+        return {"type": t, "target": tgt, "cb": cb} if (tgt and cb) else None
+
+    if t == "raise_all_levies":
+        ut = "navy" if str(act.get("unit_type") or "").lower() == "navy" else "army"
+        return {"type": t, "unit_type": ut}
+
+    if t in ("peace_suggest_and_send", "reform_to_monarchy"):
+        return {"type": t}
+
+    if t == "white_peace":
+        tgt = _sanitize_ident(act.get("target")).upper()
+        return {"type": t, "target": tgt} if tgt else None
+
+    if t == "add_spy_network":
+        tgt = _sanitize_ident(act.get("target")).upper()
+        val = max(1.0, min(50.0, _parse_num(act.get("value") or 10.0)))
+        return {"type": t, "target": tgt, "value": val} if tgt else None
+
+    if t == "add_casus_belli":
+        tgt = _sanitize_ident(act.get("target")).upper()
+        cb = _sanitize_ident(act.get("cb") or "cb_beaver_wars")
+        return {"type": t, "target": tgt, "cb": cb} if (tgt and cb) else None
+
+    if t == "add_rival":
+        tgt = _sanitize_ident(act.get("target")).upper()
+        return {"type": t, "target": tgt} if tgt else None
+
+    if t == "create_relation":
+        tgt = _sanitize_ident(act.get("target")).upper()
+        rel = _sanitize_ident(act.get("relation_type"))
+        return {"type": t, "target": tgt, "relation_type": rel} if (tgt and rel) else None
+
+    if t == "change_societal_value":
+        vt = _sanitize_ident(act.get("value_type"))
+        delta = max(-100.0, min(100.0, _parse_num(act.get("delta") or 0.0)))
+        return {"type": t, "value_type": vt, "delta": delta} if (vt and delta != 0.0) else None
+
+    if t == "add_reform":
+        rf = _sanitize_ident(act.get("reform"))
+        return {"type": t, "reform": rf} if rf else None
+
+    if t == "grant_estate_privilege":
+        pr = _sanitize_ident(act.get("privilege"))
+        return {"type": t, "privilege": pr} if pr else None
+
+    if t == "enact_policy":
+        po = _sanitize_ident(act.get("policy"))
+        return {"type": t, "policy": po} if po else None
+
+    if t == "create_market":
+        loc = _sanitize_ident(act.get("location"))
+        return {"type": t, "location": loc} if loc else None
+
+    if t == "form_country":
+        fid = _sanitize_ident(act.get("formable"))
+        return {"type": t, "formable": fid} if fid else None
+
+    return None
 
 
 def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
@@ -330,6 +366,172 @@ def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _extract_json_obj(raw_text: str) -> dict[str, Any]:
+    s = raw_text.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+    start = s.find("{")
+    end = s.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        s = s[start : end + 1]
+    return json.loads(s)
+
+
+def _emergency_catalog_candidates(
+    state: dict[str, Any],
+    catalog: dict[str, Any],
+) -> tuple[dict[str, str], dict[str, dict[str, Any]], dict[str, str], dict[str, dict[str, Any]]]:
+    """Tiny catalog-derived fallback only if Stage 1 HTTP proposer fails transiently."""
+    p_crit = {"hold": "Take no manual primary action this cycle."}
+    p_map: dict[str, dict[str, Any]] = {}
+    s_crit = {"none": "No secondary action needed right now."}
+    s_map: dict[str, dict[str, Any]] = {}
+
+    cabs = catalog.get("cabinet_actions") or []
+    for c in cabs[:3]:
+        cid = _sanitize_ident(c.get("id"))
+        if cid:
+            k = f"cabinet:{cid}"
+            p_crit[k] = f"Assign cabinet action {cid} ({c.get('name')})."
+            p_map[k] = {"type": "assign_cabinet", "action_id": cid}
+
+    nbrs = state.get("neighbor_countries") or []
+    cbs = catalog.get("casus_belli") or []
+    default_cb = _sanitize_ident(cbs[0]["id"]) if cbs else "cb_beaver_wars"
+    for n in nbrs[:2]:
+        tag = _sanitize_ident(n.get("tag")).upper()
+        if tag:
+            s_crit[f"spy:{tag}"] = f"Build +10 spy network on {tag}."
+            s_map[f"spy:{tag}"] = {"type": "add_spy_network", "target": tag, "value": 10.0}
+            s_crit[f"cb:{tag}"] = f"Fabricate {default_cb} against {tag}."
+            s_map[f"cb:{tag}"] = {"type": "add_casus_belli", "target": tag, "cb": default_cb}
+    return p_crit, p_map, s_crit, s_map
+
+
+def _propose_dynamic_candidates(
+    key: str,
+    state: dict[str, Any],
+    catalog: dict[str, Any],
+    proposer_model: str,
+    timeout: float,
+) -> tuple[dict[str, str], dict[str, dict[str, Any]], dict[str, str], dict[str, dict[str, Any]], dict[str, Any]]:
+    """Stage 1: Ask the model to dynamically generate legal candidate actions from live state + catalog."""
+    system_prompt = (
+        "You are Stage 1 (Dynamic Action Proposer) for a grand-strategy AI playing Europa Universalis V (EU5). "
+        "Given the live game state, user directive, supported engine action schemas, and reflected EU5 entity catalog IDs, "
+        "dynamically propose the most relevant concrete candidate actions for THIS exact moment.\n"
+        "Return ONLY valid JSON with this exact shape:\n"
+        "{\n"
+        '  "primary_candidates": [{"key": "short_unique_key", "description": "concise reason/cost", "action": {"type": "...", ...}}],\n'
+        '  "secondary_candidates": [{"key": "short_unique_key", "description": "concise reason", "action": {"type": "...", ...}}]\n'
+        "}\n"
+        "Rules:\n"
+        "- Propose 4 to 7 diverse primary_candidates and 2 to 5 secondary_candidates.\n"
+        "- Use ONLY real IDs from the provided state (location tags, province_definition tags, neighbor tags) "
+        "and the provided reflected EU5 catalog (cabinet_actions, building_types, road_types, location_ranks, "
+        "societal_values, casus_belli, government_reforms, estate_privileges, formable_countries).\n"
+        "- Do NOT include 'hold' or 'none' (those are added automatically).\n"
+        "- Every action object must match one key in action_schemas exactly."
+    )
+    user_payload = {
+        "state": state,
+        "action_schemas": SUPPORTED_ACTION_SCHEMAS,
+        "eu5_catalog": catalog,
+    }
+    body = {
+        "model": proposer_model,
+        "temperature": 0.2,
+        "max_tokens": 2200,
+        "reasoning": {"effort": "low"},
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+        ],
+    }
+    req = urllib.request.Request(
+        CHAT_URL,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://localhost/eu5-api",
+            "X-Title": "eu5-api-dynamic-proposer",
+        },
+        method="POST",
+    )
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        latency_ms = int((time.time() - t0) * 1000)
+        txt = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or "{}"
+        parsed = _extract_json_obj(txt)
+        cost = float((data.get("usage") or {}).get("cost") or 0.0)
+        used_model = str(data.get("model") or proposer_model)
+
+        p_crit: dict[str, str] = {"hold": "Take no manual primary action this cycle."}
+        p_map: dict[str, dict[str, Any]] = {}
+        for idx, item in enumerate(parsed.get("primary_candidates") or []):
+            if not isinstance(item, dict):
+                continue
+            valid_act = _validate_proposed_action(item.get("action"))
+            if valid_act is None:
+                continue
+            k = _sanitize_key(item.get("key"), f"p_{idx}")
+            if k in ("hold", "none") or k in p_crit:
+                k = f"{k}_{idx}"
+            p_crit[k] = str(item.get("description") or f"Execute {valid_act['type']}")[:220]
+            p_map[k] = valid_act
+
+        s_crit: dict[str, str] = {"none": "No secondary diplomatic or military action needed right now."}
+        s_map: dict[str, dict[str, Any]] = {}
+        for idx, item in enumerate(parsed.get("secondary_candidates") or []):
+            if not isinstance(item, dict):
+                continue
+            valid_act = _validate_proposed_action(item.get("action"))
+            if valid_act is None:
+                continue
+            k = _sanitize_key(item.get("key"), f"s_{idx}")
+            if k in ("hold", "none") or k in s_crit:
+                k = f"{k}_{idx}"
+            s_crit[k] = str(item.get("description") or f"Execute {valid_act['type']}")[:220]
+            s_map[k] = valid_act
+
+        if len(p_map) == 0:
+            fb_p, fb_pm, fb_s, fb_sm = _emergency_catalog_candidates(state, catalog)
+            p_crit, p_map = fb_p, fb_pm
+            if len(s_map) == 0:
+                s_crit, s_map = fb_s, fb_sm
+            fallback_used = True
+        else:
+            fallback_used = False
+
+        meta = {
+            "proposer_model": used_model,
+            "proposer_latency_ms": latency_ms,
+            "proposer_cost": cost,
+            "proposer_fallback": fallback_used,
+            "proposed_primary": list(p_map.keys()),
+            "proposed_secondary": list(s_map.keys()),
+        }
+        return p_crit, p_map, s_crit, s_map, meta
+    except Exception as err:
+        latency_ms = int((time.time() - t0) * 1000)
+        p_crit, p_map, s_crit, s_map = _emergency_catalog_candidates(state, catalog)
+        meta = {
+            "proposer_model": f"fallback:{type(err).__name__}",
+            "proposer_latency_ms": latency_ms,
+            "proposer_cost": 0.0,
+            "proposer_fallback": True,
+            "proposer_error": str(err)[:200],
+            "proposed_primary": list(p_map.keys()),
+            "proposed_secondary": list(s_map.keys()),
+        }
+        return p_crit, p_map, s_crit, s_map, meta
+
+
 def _call_decisions_api(
     key: str,
     model: str,
@@ -359,136 +561,133 @@ def _call_decisions_api(
     return data, int((time.time() - t0) * 1000)
 
 
-def _call_chat_fallback(
-    key: str,
-    state: dict[str, Any],
-    primary_map: dict[str, dict[str, Any]],
-    timeout: float,
-) -> tuple[dict[str, Any], int]:
-    prompt = (
-        "Pick the single best key from allowed_keys (or 'hold') for EU5. "
-        'Return JSON: {"choice":"<key>","reasoning":"<1 sentence zh-TW>"}.'
-    )
-    body = {
-        "model": FALLBACK_CHAT_MODEL,
-        "temperature": 0.1,
-        "max_tokens": 200,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": prompt},
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {"state": state, "allowed_keys": list(primary_map.keys()) + ["hold"]},
-                    ensure_ascii=False,
-                ),
-            },
-        ],
-    }
-    req = urllib.request.Request(
-        CHAT_URL,
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://localhost/eu5-api",
-            "X-Title": "eu5-api-autonomous-commander",
-        },
-        method="POST",
-    )
-    t0 = time.time()
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    latency_ms = int((time.time() - t0) * 1000)
-    txt = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or "{}"
-    parsed = json.loads(txt.strip().strip("`"))
-    return {
-        "model": data.get("model", FALLBACK_CHAT_MODEL),
-        "parsed": parsed,
-        "usage": data.get("usage") or {},
-    }, latency_ms
-
-
 def decide_with_gemini_decision(
     context: dict[str, Any],
     model: str = DEFAULT_MODEL,
     timeout: float = 15.0,
+    proposer_model: str = PROPOSER_MODEL,
 ) -> dict[str, Any]:
     key = load_openrouter_key()
     state = _compact_state(context)
-    questions, primary_map, secondary_map = _build_decision_questions(context)
+    catalog = _load_dynamic_eu5_catalog()
+    my_tag = str(state.get("tag") or "ONO").upper()
+    directive = state.get("directive") or {}
+    focus = str(directive.get("focus") or "balanced")
+    target_country = str(directive.get("target_country") or "").strip().upper()
 
-    try:
-        res, latency_ms = _call_decisions_api(key, model, state, questions, timeout)
-        ans = res.get("answers") or {}
-        pa = ans.get("primary_action") or {}
-        sa = ans.get("secondary_action") or {}
-        st = ans.get("save_treasury") or {}
-        ea = ans.get("enable_expansion_automation") or {}
-        cr = ans.get("crisis_level") or {}
+    # Stage 1: Dynamic candidate generation from live state + reflected EU5 catalog
+    p_crit, p_map, s_crit, s_map, p_meta = _propose_dynamic_candidates(
+        key, state, catalog, proposer_model=proposer_model, timeout=max(20.0, timeout)
+    )
 
-        p_choice = str(pa.get("choice") or "hold")
-        p_conf = float(pa.get("confidence") or 0.0)
-        s_choice = str(sa.get("choice") or "none")
-        s_conf = float(sa.get("confidence") or 0.0)
-        save_treasury_prob = float(st.get("noul") or 0.0)
-        expand_auto_prob = float(ea.get("noul") or 0.0)
-        crisis_score = float(cr.get("score") or 0.0)
-        cost = float((res.get("usage") or {}).get("cost") or 0.0)
+    target_clause = f" Preferred target from directive: {target_country}." if target_country else ""
+    questions: dict[str, Any] = {
+        "primary_action": {
+            "type": "choice",
+            "instructions": (
+                f"You are commanding {my_tag} in EU5 (user focus={focus}).{target_clause} "
+                "Pick the single best primary action from these dynamically proposed candidates. "
+                "The highest-probability choice (argmax) will ALWAYS execute directly."
+            ),
+            "criteria": p_crit,
+        },
+        "secondary_action": {
+            "type": "choice",
+            "instructions": (
+                "Pick the single best optional secondary action (or 'none'). "
+                "The highest-probability choice (argmax) will ALWAYS execute directly."
+            ),
+            "criteria": s_crit,
+        },
+        "save_treasury": {
+            "type": "noul",
+            "instructions": (
+                "Should automated building/RGO/subsidy spending be paused right now to accumulate treasury gold "
+                "for expansion, roads, urbanization, or war? (Binary: true iff >= 50%.)"
+            ),
+        },
+        "enable_expansion_automation": {
+            "type": "noul",
+            "instructions": (
+                "Should EU5 native expansion automation (colonies, exploration, army/navy builder, cabinet actions) "
+                "be enabled right now? (Binary: true iff >= 50%.)"
+            ),
+        },
+        "crisis_level": {
+            "type": "score",
+            "instructions": "Assess current national crisis severity.",
+            "criteria": [
+                "0: Calm growth",
+                "1: Minor dip",
+                "2: Active war or low stability",
+                "3: Severe emergency",
+            ],
+        },
+    }
 
-        actions: list[dict[str, Any]] = []
-        if p_choice != "hold" and p_conf >= DECISION_THRESHOLD and p_choice in primary_map:
-            actions.append(primary_map[p_choice])
-        if s_choice != "none" and s_conf >= DECISION_THRESHOLD and s_choice in secondary_map:
-            actions.append(secondary_map[s_choice])
+    # Stage 2: Probability arbitration (argmax for choices, >= 50% for binary noul toggles)
+    res, dec_latency_ms = _call_decisions_api(key, model, state, questions, timeout)
+    ans = res.get("answers") or {}
+    pa = ans.get("primary_action") or {}
+    sa = ans.get("secondary_action") or {}
+    st = ans.get("save_treasury") or {}
+    ea = ans.get("enable_expansion_automation") or {}
+    cr = ans.get("crisis_level") or {}
 
-        toggles = {
-            "save_treasury": save_treasury_prob >= DECISION_THRESHOLD,
-            "enable_expansion_automation": expand_auto_prob >= DECISION_THRESHOLD,
-        }
+    p_choice = str(pa.get("choice") or "hold")
+    p_conf = float(pa.get("confidence") or 0.0)
+    s_choice = str(sa.get("choice") or "none")
+    s_conf = float(sa.get("confidence") or 0.0)
+    save_treasury_prob = float(st.get("noul") or 0.0)
+    expand_auto_prob = float(ea.get("noul") or 0.0)
+    crisis_score = float(cr.get("score") or 0.0)
+    dec_cost = float((res.get("usage") or {}).get("cost") or 0.0)
+    total_cost = dec_cost + float(p_meta.get("proposer_cost") or 0.0)
+    total_latency_ms = dec_latency_ms + int(p_meta.get("proposer_latency_ms") or 0)
 
-        reasoning = (
-            f"主決策={p_choice}({p_conf*100:.0f}%) | 輔決策={s_choice}({s_conf*100:.0f}%) "
-            f"| 存錢開關={save_treasury_prob*100:.0f}% | 擴張自動化={expand_auto_prob*100:.0f}% "
-            f"| 危機分={crisis_score:.2f}"
-        )
-        rec = {
-            "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "date": state.get("date"),
-            "event": context.get("trigger_event"),
-            "model": str(res.get("model") or model),
-            "latency_ms": latency_ms,
-            "cost": cost,
-            "threshold": DECISION_THRESHOLD,
-            "primary_choice": p_choice,
-            "primary_conf": round(p_conf, 4),
-            "secondary_choice": s_choice,
-            "secondary_conf": round(s_conf, 4),
-            "save_treasury_prob": round(save_treasury_prob, 4),
-            "expand_auto_prob": round(expand_auto_prob, 4),
-            "crisis_score": round(crisis_score, 4),
-            "toggles": toggles,
-            "reasoning": reasoning,
-            "actions": actions,
-        }
-    except Exception as dec_err:
-        fb, latency_ms = _call_chat_fallback(key, state, primary_map, timeout=20.0)
-        ch = str((fb.get("parsed") or {}).get("choice") or "hold")
-        rs = str((fb.get("parsed") or {}).get("reasoning") or f"Decisions API fallback: {dec_err}")
-        actions = [primary_map[ch]] if ch in primary_map else []
-        rec = {
-            "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "date": state.get("date"),
-            "event": context.get("trigger_event"),
-            "model": str(fb.get("model") or FALLBACK_CHAT_MODEL),
-            "latency_ms": latency_ms,
-            "cost": float((fb.get("usage") or {}).get("cost") or 0.0),
-            "threshold": DECISION_THRESHOLD,
-            "primary_choice": ch,
-            "toggles": {},
-            "reasoning": f"[fallback] {rs}",
-            "actions": actions,
-        }
+    # ARGMAX selection for multi-option choices (no 50% cutoff!)
+    actions: list[dict[str, Any]] = []
+    if p_choice != "hold" and p_choice in p_map:
+        actions.append(p_map[p_choice])
+    if s_choice != "none" and s_choice in s_map:
+        actions.append(s_map[s_choice])
+
+    # Binary >= 50% rule for 2-outcome noul toggles
+    toggles = {
+        "save_treasury": save_treasury_prob >= BINARY_THRESHOLD,
+        "enable_expansion_automation": expand_auto_prob >= BINARY_THRESHOLD,
+    }
+
+    reasoning = (
+        f"主決策(argmax)={p_choice}({p_conf*100:.0f}%) | 輔決策(argmax)={s_choice}({s_conf*100:.0f}%) "
+        f"| 存錢開關={save_treasury_prob*100:.0f}% | 擴張自動化={expand_auto_prob*100:.0f}% "
+        f"| 危機分={crisis_score:.2f} | 動態候選={len(p_map)}+{len(s_map)}"
+    )
+    rec = {
+        "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "date": state.get("date"),
+        "event": context.get("trigger_event"),
+        "model": str(res.get("model") or model),
+        "proposer_model": p_meta.get("proposer_model"),
+        "latency_ms": total_latency_ms,
+        "proposer_latency_ms": p_meta.get("proposer_latency_ms"),
+        "decision_latency_ms": dec_latency_ms,
+        "cost": round(total_cost, 7),
+        "selection_mode": "argmax_choice+50pct_noul",
+        "proposed_primary": p_meta.get("proposed_primary"),
+        "proposed_secondary": p_meta.get("proposed_secondary"),
+        "proposer_fallback": p_meta.get("proposer_fallback", False),
+        "primary_choice": p_choice,
+        "primary_conf": round(p_conf, 4),
+        "secondary_choice": s_choice,
+        "secondary_conf": round(s_conf, 4),
+        "save_treasury_prob": round(save_treasury_prob, 4),
+        "expand_auto_prob": round(expand_auto_prob, 4),
+        "crisis_score": round(crisis_score, 4),
+        "toggles": toggles,
+        "reasoning": reasoning,
+        "actions": actions,
+    }
 
     DECISION_LOG.parent.mkdir(parents=True, exist_ok=True)
     with DECISION_LOG.open("a", encoding="utf-8") as f:
@@ -499,7 +698,7 @@ def decide_with_gemini_decision(
 decide_with_gemini = decide_with_gemini_decision
 
 
-def _smoke_test(model: str) -> int:
+def _smoke_test(model: str, proposer_model: str) -> int:
     with urllib.request.urlopen(f"{EU5_API_BASE}/api/v1/live/briefing?limit=10", timeout=15) as r:
         brief = json.loads(r.read().decode("utf-8"))
     ov = brief.get("overview") or {}
@@ -547,7 +746,7 @@ def _smoke_test(model: str) -> int:
         "neighbor_countries": strat.get("neighbor_countries") or [],
         "recent_actions": [],
     }
-    res = decide_with_gemini_decision(ctx, model=model)
+    res = decide_with_gemini_decision(ctx, model=model, proposer_model=proposer_model)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
@@ -556,9 +755,10 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke-test", action="store_true")
     ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--proposer-model", default=PROPOSER_MODEL)
     args = ap.parse_args()
     if args.smoke_test:
-        raise SystemExit(_smoke_test(args.model))
+        raise SystemExit(_smoke_test(args.model, args.proposer_model))
 
 
 if __name__ == "__main__":
