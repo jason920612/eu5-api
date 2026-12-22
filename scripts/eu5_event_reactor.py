@@ -688,6 +688,23 @@ def run_reactor(
     }
 
     def heartbeat_loop() -> None:
+        def abort_stream(payload: dict[str, Any]) -> None:
+            with hb_lock:
+                hb_state["stall_payload"] = payload
+                r = hb_state["resp"]
+            if r is not None:
+                try:
+                    raw = getattr(getattr(r, "fp", None), "raw", None)
+                    sock = getattr(raw, "_sock", None)
+                    if sock is not None:
+                        sock.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    r.close()
+                except Exception:
+                    pass
+
         while True:
             time.sleep(3.0)
             with hb_lock:
@@ -705,7 +722,7 @@ def run_reactor(
             is_paused_h = str(ov_h.get("is_paused") or "")
             is_dialog_h = str(ov_h.get("is_showing_dialog") or "")
             if not running_h:
-                payload = {
+                abort_stream({
                     "silence_s": round(silence, 1),
                     "eu5_running": running_h,
                     "phase": phase_h,
@@ -713,15 +730,7 @@ def run_reactor(
                     "is_showing_dialog": is_dialog_h,
                     "date": ov_h.get("date"),
                     "err": error_log_lines(),
-                }
-                with hb_lock:
-                    hb_state["stall_payload"] = payload
-                    r = hb_state["resp"]
-                if r is not None:
-                    try:
-                        r.close()
-                    except Exception:
-                        pass
+                })
                 return
             if phase_h != "in_game":
                 with hb_lock:
@@ -730,7 +739,7 @@ def run_reactor(
                 if streak < 3:
                     print(f"[HEARTBEAT] Transient phase={phase_h} (streak {streak}/3), retrying", flush=True)
                     continue
-                payload = {
+                abort_stream({
                     "silence_s": round(silence, 1),
                     "eu5_running": running_h,
                     "phase": phase_h,
@@ -738,15 +747,7 @@ def run_reactor(
                     "is_showing_dialog": is_dialog_h,
                     "date": ov_h.get("date"),
                     "err": error_log_lines(),
-                }
-                with hb_lock:
-                    hb_state["stall_payload"] = payload
-                    r = hb_state["resp"]
-                if r is not None:
-                    try:
-                        r.close()
-                    except Exception:
-                        pass
+                })
                 return
             with hb_lock:
                 hb_state["non_ingame_streak"] = 0
@@ -768,7 +769,7 @@ def run_reactor(
                         flush=True,
                     )
                     continue
-                payload = {
+                abort_stream({
                     "silence_s": round(silence, 1),
                     "eu5_running": running_h,
                     "phase": phase_h,
@@ -776,18 +777,10 @@ def run_reactor(
                     "is_showing_dialog": is_dialog_h,
                     "date": ov_h.get("date"),
                     "err": error_log_lines(),
-                }
-                with hb_lock:
-                    hb_state["stall_payload"] = payload
-                    r = hb_state["resp"]
-                if r is not None:
-                    try:
-                        r.close()
-                    except Exception:
-                        pass
+                })
                 return
             if silence >= max(heartbeat_sec * 4, 45.0):
-                payload = {
+                abort_stream({
                     "silence_s": round(silence, 1),
                     "eu5_running": running_h,
                     "phase": phase_h,
@@ -795,15 +788,7 @@ def run_reactor(
                     "is_showing_dialog": is_dialog_h,
                     "date": ov_h.get("date"),
                     "err": error_log_lines(),
-                }
-                with hb_lock:
-                    hb_state["stall_payload"] = payload
-                    r = hb_state["resp"]
-                if r is not None:
-                    try:
-                        r.close()
-                    except Exception:
-                        pass
+                })
                 return
 
     hb_thread = threading.Thread(target=heartbeat_loop, name="eu5-heartbeat", daemon=True)
@@ -882,6 +867,13 @@ def run_reactor(
             print(f"[REACTOR] SSE connected, Speed 5 running (pure_model=True, brain={brain_label}, heartbeat={heartbeat_sec:.0f}s)...", flush=True)
 
             while not hb_state["stop"]:
+                with hb_lock:
+                    stall = hb_state["stall_payload"]
+                if stall is not None:
+                    wake_reason = "HEARTBEAT_STALL"
+                    wake_payload = stall
+                    print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
+                    break
                 try:
                     raw_line = resp.readline()
                 except (TimeoutError, socket.timeout):

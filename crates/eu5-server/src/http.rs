@@ -183,6 +183,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/game/status", get(get_game_status))
         .route("/api/v1/game/launch", post(launch_game))
         .route("/api/v1/menu/continue", post(menu_continue))
+        .route("/api/v1/menu/load_latest", post(menu_load_latest))
         .route("/api/v1/menu/load", post(menu_load))
         .route("/api/v1/menu/new_game", post(menu_new_game))
         .route("/api/v1/menu/to_lobby", post(menu_to_lobby))
@@ -1031,6 +1032,10 @@ async fn launch_game() -> impl IntoResponse {
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", "CrashReporter.exe"])
+            .output();
+        std::thread::sleep(Duration::from_millis(500));
         let res = std::process::Command::new(r"C:\Program Files (x86)\Steam\steam.exe")
             .args(["-applaunch", "3450310", "-debug_mode", "-filewatcher"])
             .spawn();
@@ -1057,6 +1062,39 @@ async fn launch_game() -> impl IntoResponse {
 #[utoipa::path(post, path = "/api/v1/menu/continue", responses((status = 200)))]
 async fn menu_continue(State(st): State<AppState>) -> impl IntoResponse {
     match dispatch_menu_cmd(&st, "FrontEndMainView.OnContinue").await {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Debug, Deserialize, Default, utoipa::ToSchema)]
+struct MenuLoadLatestReq {
+    #[serde(default)]
+    match_substr: Option<String>,
+    #[serde(default, alias = "match")]
+    r#match: Option<String>,
+}
+
+#[utoipa::path(post, path = "/api/v1/menu/load_latest", responses((status = 200)))]
+async fn menu_load_latest(
+    State(st): State<AppState>,
+    req: Option<Json<MenuLoadLatestReq>>,
+) -> impl IntoResponse {
+    let raw = req
+        .and_then(|Json(r)| r.r#match.or(r.match_substr))
+        .unwrap_or_default();
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let expr = if clean.is_empty() {
+        "GetVariableSystem.Clear('eu5_api_load_match');GetVariableSystem.Set('eu5_api_menu_op', 'load_latest');FrontEndMainView.OnLoad".to_string()
+    } else {
+        format!(
+            "GetVariableSystem.Set('eu5_api_load_match', '{clean}');GetVariableSystem.Set('eu5_api_menu_op', 'load_latest');FrontEndMainView.OnLoad"
+        )
+    };
+    match dispatch_menu_cmd(&st, &expr).await {
         Ok(v) => (StatusCode::OK, Json(v)),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
     }
