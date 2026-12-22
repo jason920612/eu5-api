@@ -150,6 +150,10 @@ pub enum ActionKind {
         target: String,
         relation_type: String,
     },
+    ArrangeRoyalMarriage {
+        #[serde(default)]
+        target: Option<String>,
+    },
     WhitePeace {
         target: String,
     },
@@ -207,6 +211,7 @@ impl ActionKind {
             Self::AddCasusBelli { .. } => "add_casus_belli",
             Self::AddRival { .. } => "add_rival",
             Self::CreateRelation { .. } => "create_relation",
+            Self::ArrangeRoyalMarriage { .. } => "arrange_royal_marriage",
             Self::WhitePeace { .. } => "white_peace",
             Self::AnnexCountry { .. } => "annex_country",
             Self::AbandonColonialCharter { .. } => "abandon_colonial_charter",
@@ -397,7 +402,7 @@ types Eu5ApiDispatchTypes\n\
 \t\tvisible = yes\n\
 {states}\t\tstate = {{\n\
 \t\t\tname = eu5_api_tick\n\
-\t\t\tduration = 0.1\n\
+\t\t\tduration = 1.0\n\
 \t\t\ton_finish = \"[ExecuteConsoleCommand('run eu5_api_poll.txt')]\"\n\
 \t\t\tnext = eu5_api_tick\n\
 \t\t}}\n\
@@ -872,7 +877,7 @@ pub fn compile_action(
             route = "poll_script".to_string();
             let pd = sanitize_ident(province_definition);
             let body = format!(
-                "\tcreate_colonial_charter = province_definition:{pd}\n\
+                "\tcreate_colonial_charter = {{ target = province_definition:{pd} }}\n\
 \tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"kind\\\":\\\"create_colonial_charter\\\",\\\"province_definition\\\":\\\"{pd}\\\",\\\"gold\\\":\\\"[GetPlayer.GetCurrencyValue('gold')]\\\",\\\"date\\\":\\\"[GetDateString]\\\"}}\""
             );
             run_script = Some(wrap_idempotent_poll(req_id, &body));
@@ -979,9 +984,31 @@ pub fn compile_action(
             } else {
                 String::new()
             };
-            // Uses `prev` — ZERO custom save_scope_as!
-            let body = format!(
-                "\trandom_character = {{\n\
+            // Uses `prev` and temporary scope — ZERO custom save_scope_as!
+            let body = if aid == "appease_estate" {
+                format!(
+                    "\tif = {{\n\
+\t\tlimit = {{ any_estate = {{ satisfaction < 0.5 }} }}\n\
+\t\trandom_estate = {{\n\
+\t\t\tlimit = {{ satisfaction < 0.5 }}\n\
+\t\t\tsave_temporary_scope_as = eu5_api_est\n\
+\t\t}}\n\
+\t\trandom_character = {{\n\
+\t\t\tlimit = {{ can_serve_in_cabinet_of = root }}\n\
+\t\t\troot = {{\n\
+\t\t\t\trandom_cabinet = {{\n\
+\t\t\t\t\tlimit = {{ NOT = {{ has_cabinet_action = yes }} }}\n\
+\t\t\t\t\tadd_to_cabinet = prev\n\
+\t\t\t\t\tset_cabinet_action = {{ type = cabinet_action:appease_estate target = scope:eu5_api_est }}\n\
+\t\t\t\t}}\n\
+\t\t\t}}\n\
+\t\t}}\n\
+\t}}\n\
+\tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"kind\\\":\\\"assign_cabinet\\\",\\\"action_id\\\":\\\"{aid}\\\",\\\"date\\\":\\\"[GetDateString]\\\"}}\""
+                )
+            } else {
+                format!(
+                    "\trandom_character = {{\n\
 \t\tlimit = {{ can_serve_in_cabinet_of = root }}\n\
 \t\troot = {{\n\
 \t\t\trandom_cabinet = {{\n\
@@ -992,7 +1019,8 @@ pub fn compile_action(
 \t\t}}\n\
 \t}}\n\
 \tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"kind\\\":\\\"assign_cabinet\\\",\\\"action_id\\\":\\\"{aid}\\\",\\\"date\\\":\\\"[GetDateString]\\\"}}\""
-            );
+                )
+            };
             run_script = Some(wrap_idempotent_poll(req_id, &body));
             expects_ack = true;
         }
@@ -1144,6 +1172,51 @@ pub fn compile_action(
 \t}}\n\
 \tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"kind\\\":\\\"create_relation\\\",\\\"target\\\":\\\"{tgt}\\\",\\\"relation_type\\\":\\\"{rt}\\\",\\\"date\\\":\\\"[GetDateString]\\\"}}\""
             );
+            run_script = Some(wrap_idempotent_poll(req_id, &body));
+            expects_ack = true;
+        }
+        ActionKind::ArrangeRoyalMarriage { target } => {
+            route = "poll_script".to_string();
+            let tgt_opt = target
+                .as_deref()
+                .map(|s| sanitize_ident(s).to_ascii_uppercase())
+                .filter(|s| !s.is_empty() && s != "DOMESTIC");
+            let body = if let Some(tgt) = tgt_opt {
+                format!(
+                    "\tif = {{\n\
+\t\tlimit = {{ exists = c:{tgt} NOT = {{ this = c:{tgt} }} }}\n\
+\t\trandom_character = {{\n\
+\t\t\tlimit = {{ is_eligible_for_royal_marriage = yes is_married = no }}\n\
+\t\t\tsave_temporary_scope_as = eu5_api_royal_self\n\
+\t\t}}\n\
+\t\tif = {{\n\
+\t\t\tlimit = {{ exists = scope:eu5_api_royal_self }}\n\
+\t\t\tc:{tgt} = {{\n\
+\t\t\t\trandom_character = {{\n\
+\t\t\t\t\tlimit = {{ is_eligible_for_royal_marriage = yes is_married = no can_marry_character = scope:eu5_api_royal_self }}\n\
+\t\t\t\t\tmarry_character = scope:eu5_api_royal_self\n\
+\t\t\t\t}}\n\
+\t\t\t}}\n\
+\t\t}}\n\
+\t}}\n\
+\tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"kind\\\":\\\"arrange_royal_marriage\\\",\\\"target\\\":\\\"{tgt}\\\",\\\"date\\\":\\\"[GetDateString]\\\"}}\""
+                )
+            } else {
+                format!(
+                    "\trandom_character = {{\n\
+\t\tlimit = {{ OR = {{ is_ruler = yes is_heir = yes }} is_adult = yes is_married = no }}\n\
+\t\tsave_temporary_scope_as = eu5_api_royal_self\n\
+\t}}\n\
+\tif = {{\n\
+\t\tlimit = {{ exists = scope:eu5_api_royal_self }}\n\
+\t\trandom_character = {{\n\
+\t\t\tlimit = {{ is_adult = yes is_married = no can_marry_character = scope:eu5_api_royal_self }}\n\
+\t\t\tmarry_character = scope:eu5_api_royal_self\n\
+\t\t}}\n\
+\t}}\n\
+\tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"kind\\\":\\\"arrange_royal_marriage\\\",\\\"target\\\":\\\"DOMESTIC\\\",\\\"date\\\":\\\"[GetDateString]\\\"}}\""
+                )
+            };
             run_script = Some(wrap_idempotent_poll(req_id, &body));
             expects_ack = true;
         }
@@ -1505,6 +1578,14 @@ mod tests {
             ActionKind::AddCasusBelli { target: "gyo".into(), cb: "cb_beaver_wars".into() },
             ActionKind::AddRival { target: "gyo".into() },
             ActionKind::CreateRelation { target: "gyo".into(), relation_type: "alliance".into() },
+            ActionKind::ArrangeRoyalMarriage { target: Some("ony".into()) },
+            ActionKind::ArrangeRoyalMarriage { target: None },
+            ActionKind::CreateColonialCharter { province_definition: "wyoming_province".into() },
+            ActionKind::AssignCabinet {
+                action_id: "appease_estate".into(),
+                target_location: None,
+                target_province_def: None,
+            },
             ActionKind::WhitePeace { target: "gyo".into() },
             ActionKind::AnnexCountry { target: "gyo".into(), reason: Some("Diplomatic".into()) },
             ActionKind::DestroyBuilding { location: "tsikahiotsisto".into(), building_type: "market_village".into() },
@@ -1530,6 +1611,88 @@ mod tests {
             assert!(!s.contains("save_scope_as"), "v4 typed action must never emit save_scope_as: {s}");
             assert!(s.contains("@@EU5API_ACK:"));
         }
+
+        // Targeted syntax regressions: colonial charter block, appease_estate guard, royal marriage
+        let cc = compile_action(
+            "reg_cc",
+            &ActionRequest {
+                domain: ActionDomain::Economy,
+                kind: ActionKind::CreateColonialCharter { province_definition: "wyoming_province".into() },
+                intent: "cc".into(),
+                formula_refs: vec![],
+                expected_delta: None,
+                visualize: None,
+                dry_run: true,
+            },
+            false,
+            &kb,
+            false,
+        );
+        let cc_s = cc.run_script_content.unwrap();
+        assert!(cc_s.contains("create_colonial_charter = { target = province_definition:wyoming_province }"), "{cc_s}");
+
+        let ap = compile_action(
+            "reg_ap",
+            &ActionRequest {
+                domain: ActionDomain::Economy,
+                kind: ActionKind::AssignCabinet {
+                    action_id: "appease_estate".into(),
+                    target_location: None,
+                    target_province_def: None,
+                },
+                intent: "ap".into(),
+                formula_refs: vec![],
+                expected_delta: None,
+                visualize: None,
+                dry_run: true,
+            },
+            false,
+            &kb,
+            false,
+        );
+        let ap_s = ap.run_script_content.unwrap();
+        assert!(ap_s.contains("any_estate = { satisfaction < 0.5 }"), "{ap_s}");
+        assert!(ap_s.contains("save_temporary_scope_as = eu5_api_est"), "{ap_s}");
+        assert!(ap_s.contains("target = scope:eu5_api_est"), "{ap_s}");
+        assert!(!ap_s.contains("save_scope_as"), "{ap_s}");
+
+        let rm = compile_action(
+            "reg_rm",
+            &ActionRequest {
+                domain: ActionDomain::Diplomacy,
+                kind: ActionKind::ArrangeRoyalMarriage { target: Some("ony".into()) },
+                intent: "rm".into(),
+                formula_refs: vec![],
+                expected_delta: None,
+                visualize: None,
+                dry_run: true,
+            },
+            false,
+            &kb,
+            false,
+        );
+        let rm_s = rm.run_script_content.unwrap();
+        assert!(rm_s.contains("marry_character = scope:eu5_api_royal_self"), "{rm_s}");
+        assert!(!rm_s.contains("save_scope_as"), "{rm_s}");
+
+        let rm_dom = compile_action(
+            "reg_rm_dom",
+            &ActionRequest {
+                domain: ActionDomain::Diplomacy,
+                kind: ActionKind::ArrangeRoyalMarriage { target: None },
+                intent: "rm_dom".into(),
+                formula_refs: vec![],
+                expected_delta: None,
+                visualize: None,
+                dry_run: true,
+            },
+            false,
+            &kb,
+            false,
+        );
+        let rm_dom_s = rm_dom.run_script_content.unwrap();
+        assert!(rm_dom_s.contains("marry_character = scope:eu5_api_royal_self"), "{rm_dom_s}");
+        assert!(!rm_dom_s.contains("save_scope_as"), "{rm_dom_s}");
 
         // Raw run_effect with save_scope_as must emit safety warning
         let bad = compile_action(

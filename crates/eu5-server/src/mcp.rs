@@ -925,6 +925,9 @@ async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Value, S
                     target: args.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     relation_type: args.get("id").and_then(|v| v.as_str()).unwrap_or("alliance").to_string(),
                 },
+                "arrange_royal_marriage" => ActionKind::ArrangeRoyalMarriage {
+                    target: args.get("target").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                },
                 "white_peace" => ActionKind::WhitePeace {
                     target: args.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 },

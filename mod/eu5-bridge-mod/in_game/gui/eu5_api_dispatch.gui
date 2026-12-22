@@ -9,19 +9,26 @@ types Eu5ApiDispatchTypes
 		alwaystransparent = yes
 		visible = yes
 
-		state = {
-			name = eu5_api_init
-			trigger_on_create = yes
-			duration = 0.1
-			on_finish = "[ExecuteConsoleCommand('run eu5_api_boot.txt')]"
-			next = eu5_api_tick
-		}
+		widget = {
+			name = "eu5_api_poller"
+			size = { 0 0 }
+			alwaystransparent = yes
+			visible = yes
 
-		state = {
-			name = eu5_api_tick
-			duration = 0.15
-			on_finish = "[ExecuteConsoleCommand('run eu5_api_poll.txt')]"
-			next = eu5_api_tick
+			state = {
+				name = eu5_api_init
+				trigger_on_create = yes
+				duration = 0.2
+				on_finish = "[ExecuteConsoleCommand('run eu5_api_boot.txt')]"
+				next = eu5_api_tick
+			}
+
+			state = {
+				name = eu5_api_tick
+				duration = 1.0
+				on_finish = "[ExecuteConsoleCommand('run eu5_api_poll.txt')]"
+				next = eu5_api_tick
+			}
 		}
 
 		# Speed control (1..5 integer value)
@@ -31,7 +38,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[OnSetGameSpeed(FixedPointToInt(GetGlobalVariable('eu5_api_want_speed').GetValue))]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_speed').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		# Idempotent pause
@@ -41,7 +47,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[OnPause]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_time').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		state = {
@@ -49,7 +54,6 @@ types Eu5ApiDispatchTypes
 			trigger_when = "[And(GetGlobalVariable('eu5_api_want_pause').IsSet, IsGamePaused)]"
 			duration = 0.05
 			on_finish = "[GetScriptedGui('eu5_api_ack_time').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		# Idempotent unpause
@@ -59,7 +63,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[OnPause]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_time').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		state = {
@@ -67,7 +70,6 @@ types Eu5ApiDispatchTypes
 			trigger_when = "[And(GetGlobalVariable('eu5_api_want_unpause').IsSet, Not(IsGamePaused))]"
 			duration = 0.05
 			on_finish = "[GetScriptedGui('eu5_api_ack_time').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		# Static numeric view IDs (1..10) — zero dynamic flags
@@ -77,7 +79,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[OpenLateralView('economy')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		state = {
@@ -86,7 +87,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[OpenLateralView('production')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		state = {
@@ -95,7 +95,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[OpenLateralView('government')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		state = {
@@ -104,7 +103,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[OpenLateralView('diplomacy')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		state = {
@@ -113,7 +111,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[OpenLateralView('military')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		state = {
@@ -122,7 +119,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[OpenLateralView('trade')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		state = {
@@ -131,7 +127,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[OpenLateralView('society')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		state = {
@@ -140,7 +135,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[OpenLateralView('geopolitics')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		state = {
@@ -149,7 +143,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[OpenLateralView('advances')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		state = {
@@ -158,7 +151,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[OpenLateralView('cabinet')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		# Save snapshot to fixed slot (Rust renames to requested filename after ACK)
@@ -168,7 +160,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[ExecuteConsoleCommand('save eu5_api_snapshot')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_save').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		# Load snapshot from fixed slot (Rust copies requested save into slot before dispatch)
@@ -178,7 +169,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[ExecuteConsoleCommand('load eu5_api_load_slot')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_load').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		# Fast-forward months (3 / 12 / 60) via native console run_months
@@ -188,7 +178,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[ExecuteConsoleCommand('run_months 3')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_run_months').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		state = {
@@ -197,7 +186,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[ExecuteConsoleCommand('run_months 12')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_run_months').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		state = {
@@ -206,7 +194,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[ExecuteConsoleCommand('run_months 60')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_run_months').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 
 		# Dump engine script_docs + data_types
@@ -216,7 +203,6 @@ types Eu5ApiDispatchTypes
 			duration = 0.05
 			on_start = "[ExecuteConsoleCommands('script_docs;dump_data_types')]"
 			on_finish = "[GetScriptedGui('eu5_api_ack_docs').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
-			next = eu5_api_tick
 		}
 	}
 

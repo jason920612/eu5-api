@@ -517,11 +517,11 @@ def execute_brain_action(
         pd = str(act.get("province_definition") or "")
         if not pd or pd in tried_provs:
             return None, ""
-        tried_provs.add(pd)
         eb = error_log_lines()
         res = submit_action("economy", act, f"Model colonize {pd}")
         ed = error_log_lines() - eb
         if res.get("status") == "executed_acked" and ed <= 2:
+            tried_provs.add(pd)
             return f"charter:{pd}", ""
         return f"charter_skip:{pd}(+{ed}e)", ""
 
@@ -554,6 +554,11 @@ def execute_brain_action(
     if t == "add_rival":
         res = submit_action("diplomacy", act, f"Model rival {act.get('target')}")
         return f"rival:{act.get('target')}({res.get('status')})", ""
+
+    if t == "arrange_royal_marriage":
+        tgt_label = act.get("target") or "domestic"
+        res = submit_action("diplomacy", act, f"Model royal marriage {tgt_label}")
+        return f"marriage:{tgt_label}({res.get('status')})", ""
 
     if t == "declare_war":
         tgt = str(act.get("target") or "").upper()

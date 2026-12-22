@@ -61,6 +61,7 @@ SUPPORTED_ACTION_SCHEMAS = {
     "add_casus_belli": {"target": "country tag", "cb": "id from casus_belli"},
     "add_rival": {"target": "country tag"},
     "create_relation": {"target": "country tag", "relation_type": "id from scripted_relations (e.g. alliance, guarantee, military_access, trade_access)"},
+    "arrange_royal_marriage": {"target": "optional neighbor country tag (omit or 'domestic' for domestic ruler/heir marriage)"},
     "change_societal_value": {"value_type": "id from societal_values", "delta": "number in [-100, 100]"},
     "add_reform": {"reform_id": "id from government_reforms"},
     "grant_estate_privilege": {"privilege_id": "id from estate_privileges"},
@@ -298,6 +299,12 @@ def _validate_proposed_action(act: Any) -> dict[str, Any] | None:
             if valid_rels and rel not in valid_rels:
                 return None
         return {"type": t, "target": tgt, "relation_type": rel}
+
+    if t == "arrange_royal_marriage":
+        raw_tgt = _sanitize_ident(act.get("target")).upper()
+        if raw_tgt and raw_tgt != "DOMESTIC":
+            return {"type": t, "target": raw_tgt}
+        return {"type": t}
 
     if t == "change_societal_value":
         vt = _sanitize_ident(act.get("value_type"))
