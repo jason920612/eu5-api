@@ -227,6 +227,12 @@ def force_cabinet_action(action_id: str, reason: str) -> dict[str, Any]:
     )
 
 
+def is_game_over_overview(ov: dict[str, Any]) -> bool:
+    tag = str(ov.get("tag") or "").strip()
+    locs = str(ov.get("owned_locations") or "").strip()
+    return bool(tag) and locs == "0"
+
+
 def is_in_confederation(strat: dict[str, Any]) -> bool:
     for io in strat.get("international_orgs") or []:
         name = str(io.get("name") or "")
@@ -754,6 +760,16 @@ def run_reactor(
                 if hb_state["in_cycle"] or hb_state["paused_by_directive"]:
                     continue
                 attempts = hb_state["unpause_attempts"]
+            if is_game_over_overview(ov_h):
+                abort_stream({
+                    "reason": "GAME_OVER",
+                    "tag": ov_h.get("tag"),
+                    "date": ov_h.get("date"),
+                    "owned_locations": ov_h.get("owned_locations"),
+                    "pop": ov_h.get("pop"),
+                    "err": error_log_lines(),
+                })
+                return
             if is_paused_h == "1":
                 if attempts < 5:
                     with hb_lock:
@@ -870,7 +886,7 @@ def run_reactor(
                 with hb_lock:
                     stall = hb_state["stall_payload"]
                 if stall is not None:
-                    wake_reason = "HEARTBEAT_STALL"
+                    wake_reason = str(stall.get("reason") or "HEARTBEAT_STALL")
                     wake_payload = stall
                     print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
                     break
@@ -880,7 +896,7 @@ def run_reactor(
                     with hb_lock:
                         stall = hb_state["stall_payload"]
                     if stall is not None:
-                        wake_reason = "HEARTBEAT_STALL"
+                        wake_reason = str(stall.get("reason") or "HEARTBEAT_STALL")
                         wake_payload = stall
                         print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
                         break
@@ -889,7 +905,7 @@ def run_reactor(
                     with hb_lock:
                         stall = hb_state["stall_payload"]
                     if stall is not None:
-                        wake_reason = "HEARTBEAT_STALL"
+                        wake_reason = str(stall.get("reason") or "HEARTBEAT_STALL")
                         wake_payload = stall
                         print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
                         break
@@ -898,7 +914,7 @@ def run_reactor(
                     with hb_lock:
                         stall = hb_state["stall_payload"]
                     if stall is not None:
-                        wake_reason = "HEARTBEAT_STALL"
+                        wake_reason = str(stall.get("reason") or "HEARTBEAT_STALL")
                         wake_payload = stall
                         print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
                         break
@@ -964,8 +980,10 @@ def run_reactor(
 
                     save_now = str(directive.get("save_now") or "").strip()
                     if save_now:
-                        if not save_now.startswith("eu5_ono_"):
-                            save_now = f"eu5_ono_{save_now}"
+                        tag_s = str(cached_ov.get("tag") or p.get("tag") or "eu5").lower()
+                        prefix = f"eu5_{tag_s}_"
+                        if not save_now.startswith(prefix):
+                            save_now = f"{prefix}{save_now}"
                         sres, s_err = pause_and_save(save_now, f"Directive save {save_now}")
                         acts.append(f"save:{save_now}(+{s_err}e)")
                         if s_err <= 30:
@@ -1059,6 +1077,17 @@ def run_reactor(
                             gov_lbl = cached_ov.get("gov_type", "?")
 
                         avg_sat, avg_tgt, _ = compute_estate_health(cached_ov)
+
+                        if is_game_over_overview(cached_ov):
+                            wake_reason = "GAME_OVER"
+                            wake_payload = {
+                                "tag": cached_ov.get("tag"),
+                                "date": date,
+                                "owned_locations": cached_ov.get("owned_locations"),
+                                "pop": cached_ov.get("pop"),
+                            }
+                            print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
+                            break
 
                         # Pure model strategic decision on cycle 1 and every brain_every_months
                         if monthly_count == 1 or (brain_every_months > 0 and monthly_count % brain_every_months == 0):

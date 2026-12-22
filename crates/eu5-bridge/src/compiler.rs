@@ -551,7 +551,11 @@ fn build_live_query_script(req_id: &str, query_type: &str, target: Option<&str>,
 \tif = {{\n\
 \t\tlimit = {{ always = no has_local_variable = sv_cent has_local_variable = sv_aris has_local_variable = sv_trad has_local_variable = sv_spir has_local_variable = sv_serf has_local_variable = sv_merc has_local_variable = sv_bell has_local_variable = sv_qual has_local_variable = eu5_can_monarchy has_local_variable = eu5_can_iro }}\n\
 \t}}\n\
-\tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"query\\\":\\\"overview\\\",\\\"tag\\\":\\\"[GetPlayer.GetTag]\\\",\\\"name\\\":\\\"[GetPlayer.GetNameWithNoTooltip]\\\",\\\"date\\\":\\\"[GetDateString]\\\",\\\"year\\\":[GetCurrentYear],\\\"is_paused\\\":\\\"[IsGamePaused]\\\",\\\"is_paused_by_game\\\":\\\"[IsGamePausedByGame]\\\",\\\"is_paused_by_player\\\":\\\"[IsGamePausedByPlayer]\\\",\\\"is_showing_dialog\\\":\\\"[IsShowingDialog]\\\",\\\"speed\\\":\\\"[GetCurrentGameSpeed]\\\",\\\"gp_rank\\\":\\\"[GetPlayer.GetGreatPowerRank]\\\",\\\"gov_type\\\":\\\"[GetPlayer.GetGovernment.GetGovernmentType.GetNameWithNoTooltip]\\\",\\\"ruler\\\":\\\"[GetPlayer.GetGovernment.GetFullRulerName]\\\",\\\"owned_locations\\\":\\\"[GetPlayer.GetOwnedLocationCount]\\\",\\\"gold\\\":\\\"[GetPlayer.GetCurrencyValue('gold')]\\\",\\\"tribal_cohesion\\\":\\\"[GetPlayer.GetCurrencyValue('tribal_cohesion')]\\\",\\\"diplomats\\\":\\\"[GetPlayer.GetDiplomacy.GetNumOfDiplomats]\\\",\\\"max_diplomats\\\":\\\"[GetPlayer.GetDiplomacy.GetMaxNumOfDiplomats]\\\",\\\"income\\\":\\\"[GetPlayer.GetIncomeValue]\\\",\\\"pop\\\":\\\"[GetPlayer.GetTotalPopulationNoLink]\\\",\\\"stability\\\":\\\"[GetPlayer.GetCurrencyValue('stability')]\\\",\\\"prestige\\\":\\\"[GetPlayer.GetCurrencyValue('prestige')]\\\",\\\"legitimacy\\\":\\\"[GetPlayer.GetCurrencyValue('legitimacy')]\\\",\\\"inflation\\\":\\\"[GetPlayer.GetCurrencyValue('inflation')]\\\",\\\"war_exhaustion\\\":\\\"[GetPlayer.GetCurrencyValue('war_exhaustion')]\\\",\\\"manpower\\\":\\\"[GetPlayer.GetCurrencyValue('manpower')]\\\",\\\"max_manpower\\\":\\\"[GetPlayer.GetMaxManpowerValue]\\\",\\\"army_size\\\":\\\"[GetPlayer.GetArmySize]\\\",\\\"navy_size\\\":\\\"[GetPlayer.GetNavySizeValue]\\\",\\\"levy_power\\\":\\\"[GetPlayer.GetArmyLevyPowerValue]\\\" }}\""
+\tif = {{\n\
+\t\tlimit = {{ has_ruler = yes }}\n\
+\t\tdebug_log = \"@@EU5API_ROW:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"item\\\":{{\\\"kind\\\":\\\"overview_meta\\\",\\\"ruler\\\":\\\"[GetPlayer.GetGovernment.GetFullRulerName]\\\"}}}}\"\n\
+\t}}\n\
+\tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"query\\\":\\\"overview\\\",\\\"tag\\\":\\\"[GetPlayer.GetTag]\\\",\\\"name\\\":\\\"[GetPlayer.GetNameWithNoTooltip]\\\",\\\"date\\\":\\\"[GetDateString]\\\",\\\"year\\\":[GetCurrentYear],\\\"is_paused\\\":\\\"[IsGamePaused]\\\",\\\"is_paused_by_game\\\":\\\"[IsGamePausedByGame]\\\",\\\"is_paused_by_player\\\":\\\"[IsGamePausedByPlayer]\\\",\\\"is_showing_dialog\\\":\\\"[IsShowingDialog]\\\",\\\"speed\\\":\\\"[GetCurrentGameSpeed]\\\",\\\"gp_rank\\\":\\\"[GetPlayer.GetGreatPowerRank]\\\",\\\"gov_type\\\":\\\"[GetPlayer.GetGovernment.GetGovernmentType.GetNameWithNoTooltip]\\\",\\\"ruler\\\":\\\"\\\",\\\"owned_locations\\\":\\\"[GetPlayer.GetOwnedLocationCount]\\\",\\\"gold\\\":\\\"[GetPlayer.GetCurrencyValue('gold')]\\\",\\\"tribal_cohesion\\\":\\\"[GetPlayer.GetCurrencyValue('tribal_cohesion')]\\\",\\\"diplomats\\\":\\\"[GetPlayer.GetDiplomacy.GetNumOfDiplomats]\\\",\\\"max_diplomats\\\":\\\"[GetPlayer.GetDiplomacy.GetMaxNumOfDiplomats]\\\",\\\"income\\\":\\\"[GetPlayer.GetIncomeValue]\\\",\\\"pop\\\":\\\"[GetPlayer.GetTotalPopulationNoLink]\\\",\\\"stability\\\":\\\"[GetPlayer.GetCurrencyValue('stability')]\\\",\\\"prestige\\\":\\\"[GetPlayer.GetCurrencyValue('prestige')]\\\",\\\"legitimacy\\\":\\\"[GetPlayer.GetCurrencyValue('legitimacy')]\\\",\\\"inflation\\\":\\\"[GetPlayer.GetCurrencyValue('inflation')]\\\",\\\"war_exhaustion\\\":\\\"[GetPlayer.GetCurrencyValue('war_exhaustion')]\\\",\\\"manpower\\\":\\\"[GetPlayer.GetCurrencyValue('manpower')]\\\",\\\"max_manpower\\\":\\\"[GetPlayer.GetMaxManpowerValue]\\\",\\\"army_size\\\":\\\"[GetPlayer.GetArmySize]\\\",\\\"navy_size\\\":\\\"[GetPlayer.GetNavySizeValue]\\\",\\\"levy_power\\\":\\\"[GetPlayer.GetArmyLevyPowerValue]\\\" }}\""
             )
         }
         "locations" => {
@@ -1246,9 +1250,16 @@ pub fn compile_action(
             route = "poll_script".to_string();
             let tgt = sanitize_ident(target).to_ascii_uppercase();
             let body = format!(
-                "\tevery_current_war = {{\n\
-\t\tlimit = {{ any_war_participant = {{ this = c:{tgt} }} }}\n\
-\t\twhite_peace = this\n\
+                "\tif = {{\n\
+\t\tlimit = {{ exists = c:{tgt} }}\n\
+\t\trandom_current_war = {{\n\
+\t\t\tlimit = {{ any_war_participant = {{ this = c:{tgt} }} }}\n\
+\t\t\tsave_temporary_scope_as = eu5_api_war\n\
+\t\t}}\n\
+\t\tif = {{\n\
+\t\t\tlimit = {{ exists = scope:eu5_api_war }}\n\
+\t\t\twhite_peace = scope:eu5_api_war\n\
+\t\t}}\n\
 \t}}\n\
 \tdebug_log = \"@@EU5API_ACK:{{\\\"req_id\\\":\\\"{req_id}\\\",\\\"ok\\\":true,\\\"kind\\\":\\\"white_peace\\\",\\\"target\\\":\\\"{tgt}\\\",\\\"date\\\":\\\"[GetDateString]\\\"}}\""
             );
@@ -1739,7 +1750,32 @@ mod tests {
         assert!(ov_s.contains("societal_value:aristocracy_vs_plutocracy"), "{ov_s}");
         assert!(ov_s.contains("SCOPE.GetLocalVariable('sv_aris').GetValue"), "{ov_s}");
         assert!(ov_s.contains("eu5_can_monarchy"), "{ov_s}");
+        assert!(ov_s.contains("has_ruler = yes"), "{ov_s}");
+        assert!(ov_s.contains("GetFullRulerName"), "{ov_s}");
+        assert!(ov_s.contains("\\\"ruler\\\":\\\"\\\""), "{ov_s}");
         assert!(!ov_s.contains("save_scope_as"), "{ov_s}");
+
+        let wp = compile_action(
+            "reg_wp",
+            &ActionRequest {
+                domain: ActionDomain::Military,
+                kind: ActionKind::WhitePeace { target: "ony".into() },
+                intent: "wp".into(),
+                formula_refs: vec![],
+                expected_delta: None,
+                visualize: None,
+                dry_run: true,
+            },
+            false,
+            &kb,
+            false,
+        );
+        let wp_s = wp.run_script_content.unwrap();
+        assert!(wp_s.contains("random_current_war"), "{wp_s}");
+        assert!(wp_s.contains("save_temporary_scope_as = eu5_api_war"), "{wp_s}");
+        assert!(wp_s.contains("white_peace = scope:eu5_api_war"), "{wp_s}");
+        assert!(!wp_s.contains("save_scope_as"), "{wp_s}");
+        assert!(!wp_s.contains("white_peace = this"), "{wp_s}");
 
         // Raw run_effect with save_scope_as must emit safety warning
         let bad = compile_action(

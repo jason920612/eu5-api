@@ -261,7 +261,7 @@ def _validate_proposed_action(act: Any) -> dict[str, Any] | None:
 
     if t == "declare_war":
         tgt = _sanitize_ident(act.get("target")).upper()
-        cb = _sanitize_ident(act.get("cb") or "cb_beaver_wars")
+        cb = _sanitize_ident(act.get("cb") or "cb_conquest")
         return {"type": t, "target": tgt, "cb": cb} if (tgt and cb) else None
 
     if t == "raise_all_levies":
@@ -282,7 +282,7 @@ def _validate_proposed_action(act: Any) -> dict[str, Any] | None:
 
     if t == "add_casus_belli":
         tgt = _sanitize_ident(act.get("target")).upper()
-        cb = _sanitize_ident(act.get("cb") or "cb_beaver_wars")
+        cb = _sanitize_ident(act.get("cb") or "cb_conquest")
         return {"type": t, "target": tgt, "cb": cb} if (tgt and cb) else None
 
     if t == "add_rival":
@@ -346,7 +346,24 @@ def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
         }
         for e in (ov.get("estates") or [])
     ]
-    return {
+    iro_tags = {"ONO", "MOH", "ONE", "CAY", "SEN", "TUS", "GYO", "ONY"}
+    active_tag = str(ov.get("tag") or "").upper()
+    is_iro_tag = active_tag in iro_tags
+    state_rules: dict[str, str] = {
+        "tribe_to_monarchy": (
+            "Requires government_type=tribe, at_war=no, legitimacy>80, stability>0, "
+            "centralization_vs_decentralization<0, aristocracy_vs_plutocracy<-25 "
+            "(negative delta moves left toward centralization/aristocracy); "
+            "once can_reform_monarchy==1, reform_to_monarchy succeeds."
+        ),
+    }
+    if is_iro_tag:
+        state_rules["form_iroquois_IRO_f"] = (
+            "Requires >=80% of locations across onondowaga_province, gayogohono_province, "
+            "onondagega_province, onyotaaka_province, kanienkehaka_province; "
+            "once can_form_iro==1, form_country with formable='IRO_f' succeeds."
+        )
+    out = {
         "trigger_event": context.get("trigger_event"),
         "directive": context.get("directive") or {},
         "tag": ov.get("tag"),
@@ -367,20 +384,7 @@ def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
         "legitimacy": ov.get("legitimacy"),
         "societal_values": ov.get("societal_values") or {},
         "can_reform_monarchy": ov.get("can_reform_monarchy"),
-        "can_form_iro": ov.get("can_form_iro"),
-        "eu5_state_building_rules": {
-            "tribe_to_monarchy": (
-                "Requires government_type=tribe, at_war=no, legitimacy>80, stability>0, "
-                "centralization_vs_decentralization<0, aristocracy_vs_plutocracy<-25 "
-                "(negative delta moves left toward centralization/aristocracy); "
-                "once can_reform_monarchy==1, reform_to_monarchy succeeds."
-            ),
-            "form_iroquois_IRO_f": (
-                "Requires >=80% of locations across onondowaga_province, gayogohono_province, "
-                "onondagega_province, onyotaaka_province, kanienkehaka_province; "
-                "once can_form_iro==1, form_country with formable='IRO_f' succeeds."
-            ),
-        },
+        "eu5_state_building_rules": state_rules,
         "state_building": context.get("state_building") or {},
         "in_confederation": bool((context.get("state_building") or {}).get("in_confederation")),
         "research": ov.get("research_name"),
@@ -394,6 +398,9 @@ def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
         "neighbor_countries": context.get("neighbor_countries") or [],
         "recent_actions": (context.get("recent_actions") or [])[-10:],
     }
+    if is_iro_tag:
+        out["can_form_iro"] = ov.get("can_form_iro")
+    return out
 
 
 def _extract_json_obj(raw_text: str) -> dict[str, Any]:

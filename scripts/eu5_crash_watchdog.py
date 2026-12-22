@@ -32,6 +32,12 @@ EU5_CRASHES_DIR = EU5_USER_DIR / "crashes"
 EU5_SAVES_DIR = EU5_USER_DIR / "save games"
 
 
+def is_game_over_overview(ov: dict[str, Any]) -> bool:
+    tag = str(ov.get("tag") or "").strip()
+    locs = str(ov.get("owned_locations") or "").strip()
+    return bool(tag) and locs == "0"
+
+
 def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
@@ -317,6 +323,9 @@ def attempt_resume_from_menu(
             if want_tag and got_tag and got_tag != want_tag:
                 log(f"SAFETY ABORT: loaded tag={got_tag} != expected_tag={want_tag}; refusing to unpause/run reactor!")
                 return False, f"WRONG_TAG:{got_tag}"
+            if is_game_over_overview(ov):
+                log(f"GAME_OVER_DETECTED: tag={got_tag} date={ov.get('date')} owned_locations=0; refusing to unpause/run reactor!")
+                return False, f"GAME_OVER:{got_tag}:{ov.get('date')}"
             in_game = True
             resumed_date = ov.get("date")
             break
@@ -466,6 +475,21 @@ def main() -> int:
                     if want_tag and got_tag and got_tag != want_tag:
                         log(f"SAFETY ABORT: active tag={got_tag} != expected_tag={want_tag}; refusing to run reactor!")
                         stop_reactor(proc_holder)
+                    elif is_game_over_overview(ov):
+                        log(
+                            f"GAME_OVER_DETECTED: tag={got_tag} date={ov.get('date')} owned_locations=0; "
+                            f"stopping reactor and exiting watchdog cleanly."
+                        )
+                        stop_reactor(proc_holder)
+                        append_incident({
+                            "ts": utc_now(),
+                            "event": "game_over_detected",
+                            "tag": got_tag,
+                            "date": ov.get("date"),
+                            "owned_locations": ov.get("owned_locations"),
+                            "pop": ov.get("pop"),
+                        })
+                        return 0
                     else:
                         ensure_reactor(args, proc_holder)
                 else:

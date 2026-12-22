@@ -62,7 +62,7 @@ impl PolicyEngine {
             db,
             bus,
             ack_waiter,
-            ack_timeout: std::time::Duration::from_secs(4),
+            ack_timeout: std::time::Duration::from_secs(6),
             dispatch_lock: tokio::sync::Mutex::new(()),
         }
     }
