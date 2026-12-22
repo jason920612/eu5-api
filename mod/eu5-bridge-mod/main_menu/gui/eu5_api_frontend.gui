@@ -1,0 +1,70 @@
+# Static zero-click Main Menu & Singleplayer API bridge slots (Protocol v3.4)
+# Embeds eu5_api_frontend_cmd = {} which fires on demand via -filewatcher (0% idle CPU, 0 console spam).
+types Eu5ApiFrontendTypes
+{
+	type eu5_api_mainmenu_slot = widget {
+		name = "eu5_api_mainmenu_slot"
+		size = { 0 0 }
+		alwaystransparent = yes
+		visible = yes
+
+		eu5_api_frontend_cmd = {}
+
+		state = {
+			name = eu5_api_mm_continue
+			trigger_when = "[And3(GetVariableSystem.HasValue('eu5_api_menu_op', 'continue'), IsGamePreloadingComplete, FrontEndMainView.HasLatestPlaythrough)]"
+			duration = 0.05
+			on_start = "[GetVariableSystem.Clear('eu5_api_menu_op')]"
+			on_finish = "[FrontEndMainView.OnContinue]"
+		}
+
+		state = {
+			name = eu5_api_mm_load
+			trigger_when = "[And(GetVariableSystem.HasValue('eu5_api_menu_op', 'load'), IsGamePreloadingComplete)]"
+			duration = 0.05
+			on_start = "[GetVariableSystem.Clear('eu5_api_menu_op')]"
+			on_finish = "[ExecuteConsoleCommand('load eu5_api_load_slot')]"
+		}
+
+		state = {
+			name = eu5_api_mm_new_game
+			trigger_when = "[And(GetVariableSystem.HasValue('eu5_api_menu_op', 'new_game'), IsGamePreloadingComplete)]"
+			duration = 0.05
+			on_start = "[GetVariableSystem.Set('eu5_api_menu_op', 'to_lobby')]"
+			on_finish = "[FrontEndMainView.CheckPlaysetAndStartNewGame('OnSinglePlayer')]"
+		}
+
+		state = {
+			name = eu5_api_mm_new_game_only
+			trigger_when = "[And(GetVariableSystem.HasValue('eu5_api_menu_op', 'new_game_only'), IsGamePreloadingComplete)]"
+			duration = 0.05
+			on_start = "[GetVariableSystem.Clear('eu5_api_menu_op')]"
+			on_finish = "[FrontEndMainView.CheckPlaysetAndStartNewGame('OnSinglePlayer')]"
+		}
+
+		state = {
+			name = eu5_api_mm_quit
+			trigger_when = "[GetVariableSystem.HasValue('eu5_api_menu_op', 'quit')]"
+			duration = 0.05
+			on_start = "[GetVariableSystem.Clear('eu5_api_menu_op')]"
+			on_finish = "[FrontEndMainView.OnQuit]"
+		}
+	}
+
+	type eu5_api_singleplayer_slot = widget {
+		name = "eu5_api_singleplayer_slot"
+		size = { 0 0 }
+		alwaystransparent = yes
+		visible = yes
+
+		eu5_api_frontend_cmd = {}
+
+		state = {
+			name = eu5_api_sp_to_lobby
+			trigger_when = "[And(GetVariableSystem.HasValue('eu5_api_menu_op', 'to_lobby'), IsGamePreloadingComplete)]"
+			duration = 0.05
+			on_start = "[GetVariableSystem.Clear('eu5_api_menu_op')]"
+			on_finish = "[FrontEndSinglePlayerView.ToCountrySelect]"
+		}
+	}
+}

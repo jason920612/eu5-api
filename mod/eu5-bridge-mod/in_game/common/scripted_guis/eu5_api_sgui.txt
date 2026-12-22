@@ -1,0 +1,123 @@
+﻿# Zero-flag, zero-error-dog EU5 Native API Bridge scripted GUIs (Protocol v3.2)
+# All SDK telemetry routes exclusively to `eu5_api_sdk.log` via `test_log`.
+
+eu5_api_handshake = {
+	scope = country
+	effect = {
+		# Declare & reference all fixed SDK global variables in a reachable effect so
+		# EU5's script validator (jomini_effect.cpp:1160/1165) emits 0 warnings/errors.
+		if = {
+			limit = { always = no }
+			set_global_variable = { name = eu5_api_last_seq value = 0 }
+			set_global_variable = { name = eu5_api_req_id value = 0 }
+			set_global_variable = { name = eu5_api_want_speed value = 3 }
+			set_global_variable = { name = eu5_api_want_pause value = 1 }
+			set_global_variable = { name = eu5_api_want_unpause value = 1 }
+			set_global_variable = { name = eu5_api_want_view_id value = 1 }
+			set_global_variable = { name = eu5_api_want_save value = 1 }
+			set_global_variable = { name = eu5_api_want_load value = 1 }
+			set_global_variable = { name = eu5_api_want_docs value = 1 }
+			set_global_variable = { name = eu5_api_want_run_months value = 3 }
+			set_global_variable = { name = eu5_api_auto_event value = 1 }
+			if = {
+				limit = {
+					has_global_variable = eu5_api_last_seq
+					has_global_variable = eu5_api_req_id
+					has_global_variable = eu5_api_want_speed
+					has_global_variable = eu5_api_want_pause
+					has_global_variable = eu5_api_want_unpause
+					has_global_variable = eu5_api_want_view_id
+					has_global_variable = eu5_api_want_save
+					has_global_variable = eu5_api_want_load
+					has_global_variable = eu5_api_want_docs
+					has_global_variable = eu5_api_want_run_months
+					has_global_variable = eu5_api_auto_event
+					global_var:eu5_api_last_seq = 0
+					global_var:eu5_api_req_id = 0
+					global_var:eu5_api_want_speed = 3
+					global_var:eu5_api_want_view_id = 1
+					global_var:eu5_api_want_run_months = 3
+				}
+				remove_global_variable = eu5_api_want_docs
+			}
+		}
+		test_log = { name = eu5_api text = "@@EU5API_EVT:{\"event\":\"handshake\",\"ok\":true,\"source\":\"scripted_gui\",\"protocol\":\"v3.2\"}" }
+	}
+}
+
+eu5_api_ack_speed = {
+	scope = country
+	effect = {
+		remove_global_variable = eu5_api_want_speed
+		if = {
+			limit = {
+				NOT = { has_global_variable = eu5_api_want_pause }
+				NOT = { has_global_variable = eu5_api_want_unpause }
+			}
+			test_log = { name = eu5_api text = "@@EU5API_ACK:{\"req_id\":\"seq_[FixedPointToInt(GetGlobalVariable('eu5_api_req_id').GetValue)]\",\"ok\":true,\"kind\":\"control_time\",\"is_paused\":\"[IsGamePaused]\",\"speed\":\"[GetCurrentGameSpeed]\"}" }
+			remove_global_variable = eu5_api_req_id
+		}
+	}
+}
+
+eu5_api_ack_time = {
+	scope = country
+	effect = {
+		remove_global_variable = eu5_api_want_pause
+		remove_global_variable = eu5_api_want_unpause
+		test_log = { name = eu5_api text = "@@EU5API_ACK:{\"req_id\":\"seq_[FixedPointToInt(GetGlobalVariable('eu5_api_req_id').GetValue)]\",\"ok\":true,\"kind\":\"control_time\",\"is_paused\":\"[IsGamePaused]\",\"speed\":\"[GetCurrentGameSpeed]\"}" }
+		remove_global_variable = eu5_api_req_id
+	}
+}
+
+eu5_api_ack_view = {
+	scope = country
+	effect = {
+		test_log = { name = eu5_api text = "@@EU5API_ACK:{\"req_id\":\"seq_[FixedPointToInt(GetGlobalVariable('eu5_api_req_id').GetValue)]\",\"ok\":true,\"kind\":\"open_view\",\"view_id\":\"[FixedPointToInt(GetGlobalVariable('eu5_api_want_view_id').GetValue)]\"}" }
+		remove_global_variable = eu5_api_want_view_id
+		remove_global_variable = eu5_api_req_id
+	}
+}
+
+eu5_api_ack_save = {
+	scope = country
+	effect = {
+		remove_global_variable = eu5_api_want_save
+		test_log = { name = eu5_api text = "@@EU5API_ACK:{\"req_id\":\"seq_[FixedPointToInt(GetGlobalVariable('eu5_api_req_id').GetValue)]\",\"ok\":true,\"kind\":\"save_snapshot\",\"slot\":\"eu5_api_snapshot\"}" }
+		remove_global_variable = eu5_api_req_id
+	}
+}
+
+eu5_api_ack_load = {
+	scope = country
+	effect = {
+		remove_global_variable = eu5_api_want_load
+		test_log = { name = eu5_api text = "@@EU5API_ACK:{\"req_id\":\"seq_[FixedPointToInt(GetGlobalVariable('eu5_api_req_id').GetValue)]\",\"ok\":true,\"kind\":\"load_snapshot\",\"slot\":\"eu5_api_load_slot\"}" }
+		remove_global_variable = eu5_api_req_id
+	}
+}
+
+eu5_api_ack_docs = {
+	scope = country
+	effect = {
+		remove_global_variable = eu5_api_want_docs
+		test_log = { name = eu5_api text = "@@EU5API_ACK:{\"req_id\":\"seq_[FixedPointToInt(GetGlobalVariable('eu5_api_req_id').GetValue)]\",\"ok\":true,\"kind\":\"dump_engine_docs\"}" }
+		remove_global_variable = eu5_api_req_id
+	}
+}
+
+eu5_api_ack_run_months = {
+	scope = country
+	effect = {
+		test_log = { name = eu5_api text = "@@EU5API_ACK:{\"req_id\":\"seq_[FixedPointToInt(GetGlobalVariable('eu5_api_req_id').GetValue)]\",\"ok\":true,\"kind\":\"run_months\",\"months\":\"[FixedPointToInt(GetGlobalVariable('eu5_api_want_run_months').GetValue)]\",\"date\":\"[GetDateString]\"}" }
+		remove_global_variable = eu5_api_want_run_months
+		remove_global_variable = eu5_api_req_id
+	}
+}
+
+eu5_api_log_auto_event = {
+	scope = country
+	effect = {
+		test_log = { name = eu5_api text = "@@EU5API_EVT:{\"event\":\"auto_event_selected\",\"date\":\"[GetDateString]\"}" }
+	}
+}

@@ -1,0 +1,2 @@
+# Intentionally empty: eu5_api_dispatch_slot is declared in eu5_api_dispatch.gui
+# and mounted inside ingame_topbar.gui with 0x0 footprint.

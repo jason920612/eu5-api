@@ -1,0 +1,240 @@
+# Static zero-hot-reload, zero-dynamic-flag invisible 0x0 dispatch slot (Protocol v3.1)
+# Never overwritten at runtime. Uses ONLY fixed numeric/boolean global variables and
+# dedicated `test_log` -> `eu5_api_sdk.log` ACKs (0 error.log lines, 0 debug.log noise).
+types Eu5ApiDispatchTypes
+{
+	type eu5_api_dispatch_slot = widget {
+		name = "eu5_api_dispatch_slot"
+		size = { 0 0 }
+		alwaystransparent = yes
+		visible = yes
+
+		state = {
+			name = eu5_api_init
+			trigger_on_create = yes
+			duration = 0.1
+			on_finish = "[ExecuteConsoleCommand('run eu5_api_boot.txt')]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_tick
+			duration = 0.15
+			on_finish = "[ExecuteConsoleCommand('run eu5_api_poll.txt')]"
+			next = eu5_api_tick
+		}
+
+		# Speed control (1..5 integer value)
+		state = {
+			name = eu5_api_do_speed
+			trigger_when = "[GetGlobalVariable('eu5_api_want_speed').IsSet]"
+			duration = 0.05
+			on_start = "[OnSetGameSpeed(FixedPointToInt(GetGlobalVariable('eu5_api_want_speed').GetValue))]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_speed').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		# Idempotent pause
+		state = {
+			name = eu5_api_do_pause
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_pause').IsSet, Not(IsGamePaused))]"
+			duration = 0.05
+			on_start = "[OnPause]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_time').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_noop_pause
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_pause').IsSet, IsGamePaused)]"
+			duration = 0.05
+			on_finish = "[GetScriptedGui('eu5_api_ack_time').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		# Idempotent unpause
+		state = {
+			name = eu5_api_do_unpause
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_unpause').IsSet, IsGamePaused)]"
+			duration = 0.05
+			on_start = "[OnPause]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_time').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_noop_unpause
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_unpause').IsSet, Not(IsGamePaused))]"
+			duration = 0.05
+			on_finish = "[GetScriptedGui('eu5_api_ack_time').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		# Static numeric view IDs (1..10) — zero dynamic flags
+		state = {
+			name = eu5_api_view_1
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_view_id').IsSet, EqualTo_int32(FixedPointToInt(GetGlobalVariable('eu5_api_want_view_id').GetValue), '(int32)1'))]"
+			duration = 0.05
+			on_start = "[OpenLateralView('economy')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_view_2
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_view_id').IsSet, EqualTo_int32(FixedPointToInt(GetGlobalVariable('eu5_api_want_view_id').GetValue), '(int32)2'))]"
+			duration = 0.05
+			on_start = "[OpenLateralView('production')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_view_3
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_view_id').IsSet, EqualTo_int32(FixedPointToInt(GetGlobalVariable('eu5_api_want_view_id').GetValue), '(int32)3'))]"
+			duration = 0.05
+			on_start = "[OpenLateralView('government')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_view_4
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_view_id').IsSet, EqualTo_int32(FixedPointToInt(GetGlobalVariable('eu5_api_want_view_id').GetValue), '(int32)4'))]"
+			duration = 0.05
+			on_start = "[OpenLateralView('diplomacy')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_view_5
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_view_id').IsSet, EqualTo_int32(FixedPointToInt(GetGlobalVariable('eu5_api_want_view_id').GetValue), '(int32)5'))]"
+			duration = 0.05
+			on_start = "[OpenLateralView('military')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_view_6
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_view_id').IsSet, EqualTo_int32(FixedPointToInt(GetGlobalVariable('eu5_api_want_view_id').GetValue), '(int32)6'))]"
+			duration = 0.05
+			on_start = "[OpenLateralView('trade')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_view_7
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_view_id').IsSet, EqualTo_int32(FixedPointToInt(GetGlobalVariable('eu5_api_want_view_id').GetValue), '(int32)7'))]"
+			duration = 0.05
+			on_start = "[OpenLateralView('society')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_view_8
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_view_id').IsSet, EqualTo_int32(FixedPointToInt(GetGlobalVariable('eu5_api_want_view_id').GetValue), '(int32)8'))]"
+			duration = 0.05
+			on_start = "[OpenLateralView('geopolitics')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_view_9
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_view_id').IsSet, EqualTo_int32(FixedPointToInt(GetGlobalVariable('eu5_api_want_view_id').GetValue), '(int32)9'))]"
+			duration = 0.05
+			on_start = "[OpenLateralView('advances')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_view_10
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_view_id').IsSet, EqualTo_int32(FixedPointToInt(GetGlobalVariable('eu5_api_want_view_id').GetValue), '(int32)10'))]"
+			duration = 0.05
+			on_start = "[OpenLateralView('cabinet')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		# Save snapshot to fixed slot (Rust renames to requested filename after ACK)
+		state = {
+			name = eu5_api_do_save
+			trigger_when = "[GetGlobalVariable('eu5_api_want_save').IsSet]"
+			duration = 0.05
+			on_start = "[ExecuteConsoleCommand('save eu5_api_snapshot')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_save').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		# Load snapshot from fixed slot (Rust copies requested save into slot before dispatch)
+		state = {
+			name = eu5_api_do_load
+			trigger_when = "[GetGlobalVariable('eu5_api_want_load').IsSet]"
+			duration = 0.05
+			on_start = "[ExecuteConsoleCommand('load eu5_api_load_slot')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_load').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		# Fast-forward months (3 / 12 / 60) via native console run_months
+		state = {
+			name = eu5_api_run_months_3
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_run_months').IsSet, EqualTo_int32(FixedPointToInt(GetGlobalVariable('eu5_api_want_run_months').GetValue), '(int32)3'))]"
+			duration = 0.05
+			on_start = "[ExecuteConsoleCommand('run_months 3')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_run_months').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_run_months_12
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_run_months').IsSet, EqualTo_int32(FixedPointToInt(GetGlobalVariable('eu5_api_want_run_months').GetValue), '(int32)12'))]"
+			duration = 0.05
+			on_start = "[ExecuteConsoleCommand('run_months 12')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_run_months').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		state = {
+			name = eu5_api_run_months_60
+			trigger_when = "[And(GetGlobalVariable('eu5_api_want_run_months').IsSet, EqualTo_int32(FixedPointToInt(GetGlobalVariable('eu5_api_want_run_months').GetValue), '(int32)60'))]"
+			duration = 0.05
+			on_start = "[ExecuteConsoleCommand('run_months 60')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_run_months').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+
+		# Dump engine script_docs + data_types
+		state = {
+			name = eu5_api_do_docs
+			trigger_when = "[GetGlobalVariable('eu5_api_want_docs').IsSet]"
+			duration = 0.05
+			on_start = "[ExecuteConsoleCommands('script_docs;dump_data_types')]"
+			on_finish = "[GetScriptedGui('eu5_api_ack_docs').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			next = eu5_api_tick
+		}
+	}
+
+	# Static zero-click 1337 Lobby API bridge slot (Protocol v3.4)
+	type eu5_api_lobby_slot = widget {
+		name = "eu5_api_lobby_slot"
+		size = { 0 0 }
+		alwaystransparent = yes
+		visible = yes
+
+		eu5_api_frontend_cmd = {}
+
+		state = {
+			name = eu5_api_lobby_start
+			trigger_when = "[And(GetVariableSystem.HasValue('eu5_api_menu_op', 'start_lobby'), LobbyView.HasSelectedPlayable)]"
+			duration = 0.05
+			on_start = "[GetVariableSystem.Clear('eu5_api_menu_op')]"
+			on_finish = "[StartLobbyGame]"
+		}
+	}
+}

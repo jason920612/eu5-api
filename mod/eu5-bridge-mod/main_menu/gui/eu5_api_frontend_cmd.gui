@@ -1,0 +1,10 @@
+# Idle frontend/lobby command widget (hot-reloaded on demand via -filewatcher ONLY on menus/lobby)
+types Eu5ApiFrontendCmdTypes
+{
+	type eu5_api_frontend_cmd = widget {
+		name = "eu5_api_frontend_cmd_idle"
+		size = { 0 0 }
+		alwaystransparent = yes
+		visible = no
+	}
+}

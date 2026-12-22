@@ -1,0 +1,2 @@
+﻿# Kept intentionally non-destructive: avoids overriding vanilla `on_game_start.effect`.
+# Real-time telemetry and action dispatch run via the invisible 0x0 eu5_api_dispatch_slot.

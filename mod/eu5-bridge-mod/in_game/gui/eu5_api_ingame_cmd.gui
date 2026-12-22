@@ -1,0 +1,28 @@
+# Idle in-game command widgets (hot-reloaded on demand via -filewatcher; separate from eu5_api_dispatch.gui!)
+types Eu5ApiIngameCmdTypes
+{
+	type eu5_api_ingame_cmd = widget {
+		name = "eu5_api_ingame_cmd_idle"
+		size = { 0 0 }
+		alwaystransparent = yes
+		visible = no
+	}
+	type eu5_api_event_cmd = widget {
+		name = "eu5_api_event_cmd_idle"
+		size = { 0 0 }
+		alwaystransparent = yes
+		visible = no
+	}
+	type eu5_api_msg_cmd = widget {
+		name = "eu5_api_msg_cmd_idle"
+		size = { 0 0 }
+		alwaystransparent = yes
+		visible = no
+	}
+	type eu5_api_peace_cmd = widget {
+		name = "eu5_api_peace_cmd_idle"
+		size = { 0 0 }
+		alwaystransparent = yes
+		visible = no
+	}
+}

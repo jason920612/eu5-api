@@ -1,0 +1,8 @@
+# eu5-api configuration (all paths auto-detected if omitted)
+bind_addr = "127.0.0.1:7555"
+data_dir = "./data"
+primary_lang = "simp_chinese"
+fallback_lang = "english"
+# install_dir = "D:/SteamLibrary/steamapps/common/Europa Universalis V"
+# user_data_dir = "C:/Users/<USER>/Documents/Paradox Interactive/Europa Universalis V"
+# bridge_mod_dir = "C:/Users/<USER>/Documents/Paradox Interactive/Europa Universalis V/mod/eu5-bridge-mod"

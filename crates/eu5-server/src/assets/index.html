@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EU5 Native API Bridge</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --line:#30363d; --fg:#e6edf3; --muted:#8b949e; --acc:#58a6ff; --ok:#3fb950; --warn:#d29922; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:system-ui,-apple-system,"Segoe UI",sans-serif; font-size:14px; }
+  header { display:flex; align-items:center; justify-content:space-between; padding:14px 20px; background:var(--card); border-bottom:1px solid var(--line); }
+  header h1 { margin:0; font-size:16px; }
+  nav a { color:var(--acc); text-decoration:none; margin-left:14px; font-size:13px; }
+  main { max-width:1280px; margin:0 auto; padding:18px; display:grid; gap:16px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .stat-val { font-size:22px; font-weight:700; color:var(--acc); }
+  .stat-lbl { font-size:12px; color:var(--muted); margin-top:4px; }
+  .tabs { display:flex; gap:8px; flex-wrap:wrap; }
+  .tabs button, button.primary { background:#21262d; color:var(--fg); border:1px solid var(--line); padding:7px 14px; border-radius:6px; cursor:pointer; }
+  .tabs button.active, button.primary { background:#1f6feb; border-color:#1f6feb; }
+  input, select, textarea { background:#0d1117; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:7px 10px; font-family:inherit; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
+  pre { background:#0d1117; border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; max-height:360px; font-size:12px; margin:0; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:99px; font-size:11px; border:1px solid var(--line); }
+  .ok { color:var(--ok); border-color:var(--ok); }
+  .warn { color:var(--warn); border-color:var(--warn); }
+  .panel { display:none; }
+  .panel.active { display:block; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; }
+</style>
+</head>
+<body>
+<header>
+  <div><h1>EU5 Native API Bridge <span id="ver" class="badge">loading…</span></h1></div>
+  <nav>
+    <span id="ws-dot" class="badge warn">WS…</span>
+    <a href="/docs" target="_blank">OpenAPI Docs</a>
+    <a href="/api/v1/openapi.json" target="_blank">openapi.json</a>
+  </nav>
+</header>
+<main>
+  <div id="stats" class="grid"></div>
+  <div class="tabs">
+    <button class="active" data-tab="search">知識與 Defines 搜尋</button>
+    <button data-tab="formula">公式引擎試算</button>
+    <button data-tab="ui">原生介面目錄 (.gui)</button>
+    <button data-tab="saves">存檔與即時事件</button>
+    <button data-tab="policy">權限與原生動作</button>
+  </div>
+
+  <section id="tab-search" class="panel active card">
+    <div class="row">
+      <input id="sq" placeholder="搜尋 ID / 中文 / 英文 (例：guild / market / 市場)" style="flex:1;min-width:240px">
+      <select id="scat"><option value="">全部分類</option></select>
+      <button class="primary" onclick="doSearch()">搜尋實體</button>
+      <button onclick="doDefines()">搜尋 Defines</button>
+    </div>
+    <pre id="sout">輸入關鍵字開始查詢。</pre>
+  </section>
+
+  <section id="tab-formula" class="panel card">
+    <div class="row">
+      <input id="fid" value="guild_max_level" placeholder="Formula ID" style="min-width:220px">
+      <button onclick="loadFormula()">載入公式 AST</button>
+      <input id="fvars" value="development=20,population=100" placeholder="vars: k=v,k=v" style="min-width:240px">
+      <input id="fscopes" value="location_rank=city" placeholder="scopes: k=v" style="min-width:180px">
+      <button class="primary" onclick="evalFormula()">逐步試算</button>
+    </div>
+    <pre id="fout">點擊「載入公式 AST」或「逐步試算」。</pre>
+  </section>
+
+  <section id="tab-ui" class="panel card">
+    <div class="row">
+      <input id="uq" placeholder="篩選 View / 函式 / 熱鍵 (例：economy, government)" style="flex:1;min-width:240px">
+      <button class="primary" onclick="loadUi()">查詢 .gui 目錄</button>
+    </div>
+    <pre id="uout">點擊查詢。</pre>
+  </section>
+
+  <section id="tab-saves" class="panel card">
+    <div class="row">
+      <button class="primary" onclick="loadSaves()">重整存檔</button>
+      <button onclick="loadEvents()">重整事件</button>
+    </div>
+    <h3>本機存檔 (.eu5)</h3>
+    <pre id="savesout">loading…</pre>
+    <h3>即時事件流 (game.log / debug.log)</h3>
+    <pre id="evout">waiting…</pre>
+  </section>
+
+  <section id="tab-policy" class="panel card">
+    <div class="row">
+      <label>自治層級：
+        <select id="plevel">
+          <option value="l0_observe">L0 觀察顧問</option>
+          <option value="l1_approve">L1 逐筆審批</option>
+          <option value="l2_delegated">L2 分領域授權</option>
+          <option value="l3_full_auto">L3 全自動</option>
+        </select>
+      </label>
+      <button class="primary" onclick="savePolicy()">儲存權限</button>
+    </div>
+    <div class="row">
+      <input id="aview" value="economy" placeholder="view 名稱 (例：economy, diplomacy)">
+      <button class="primary" onclick="liveQueryState()">即時讀取玩家國家 (QueryLiveState)</button>
+      <button onclick="liveOpenView()">即時開啟介面 (OpenView 零滑鼠)</button>
+      <button onclick="previewOpenView()">Dry-Run OpenView</button>
+      <button onclick="previewPing()">Dry-Run BridgePing</button>
+    </div>
+    <pre id="aout">尚未執行動作預覽。</pre>
+  </section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.tabs button,.panel').forEach(el=>el.classList.remove('active'));
+  b.classList.add('active'); $('tab-'+b.dataset.tab).classList.add('active');
+});
+let curPolicy=null;
+async function init(){
+  const h=await fetch('/api/v1/health').then(r=>r.json());
+  $('ver').textContent='EU5 '+(h.stats.game_version||'?')+' | mod:'+(h.bridge.mod_installed?'ON':'template');
+  const cards=[
+    ['分類',h.stats.categories_count],['實體',h.stats.entities_count],
+    ['Defines',h.stats.defines_count],['公式',h.stats.formulas_count],
+    ['Effects',h.engine_docs.effects_count||0],['GUI DataTypes',h.engine_docs.gui_data_types_count||0],
+    ['中文字串',h.stats.loc_primary_keys],['解析耗時',h.stats.load_time_ms+'ms']
+  ];
+  $('stats').innerHTML=cards.map(([l,v])=>`<div class="card"><div class="stat-val">${v}</div><div class="stat-lbl">${l}</div></div>`).join('');
+  const cats=await fetch('/api/v1/knowledge/categories').then(r=>r.json());
+  cats.forEach(c=>{const o=document.createElement('option');o.value=c.category;o.textContent=`${c.category} (${c.count})`;$('scat').appendChild(o);});
+  curPolicy=await fetch('/api/v1/policy').then(r=>r.json());
+  $('plevel').value=curPolicy.level;
+  loadSaves(); loadEvents(); connectWs();
+}
+async function doSearch(){
+  const q=encodeURIComponent($('sq').value), cat=encodeURIComponent($('scat').value);
+  const res=await fetch(`/api/v1/knowledge/search?q=${q}&category=${cat}&limit=40`).then(r=>r.json());
+  $('sout').textContent=JSON.stringify(res,null,2);
+}
+async function doDefines(){
+  const q=encodeURIComponent($('sq').value);
+  const res=await fetch(`/api/v1/knowledge/defines?q=${q}&limit=50`).then(r=>r.json());
+  $('sout').textContent=JSON.stringify(res,null,2);
+}
+async function loadFormula(){
+  const id=encodeURIComponent($('fid').value.trim());
+  const res=await fetch(`/api/v1/formulas/${id}`).then(r=>r.json());
+  $('fout').textContent=JSON.stringify(res,null,2);
+}
+async function evalFormula(){
+  const id=encodeURIComponent($('fid').value.trim());
+  const parseKv=(s,num)=>{const o={};s.split(',').map(x=>x.trim()).filter(Boolean).forEach(p=>{const [k,v]=p.split('=');if(k&&v!==undefined)o[k.trim()]=num?Number(v):v.trim();});return o;};
+  const body={vars:parseKv($('fvars').value,true),scopes:parseKv($('fscopes').value,false),flags:{}};
+  const res=await fetch(`/api/v1/formulas/${id}/evaluate`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json());
+  $('fout').textContent=JSON.stringify(res,null,2);
+}
+async function loadUi(){
+  const q=encodeURIComponent($('uq').value);
+  const res=await fetch(`/api/v1/knowledge/ui-catalog?q=${q}`).then(r=>r.json());
+  $('uout').textContent=JSON.stringify(res,null,2);
+}
+async function loadSaves(){
+  const res=await fetch('/api/v1/saves').then(r=>r.json());
+  $('savesout').textContent=JSON.stringify(res,null,2);
+}
+async function loadEvents(){
+  const res=await fetch('/api/v1/events/recent?limit=25').then(r=>r.json());
+  $('evout').textContent=JSON.stringify(res,null,2);
+}
+async function savePolicy(){
+  curPolicy.level=$('plevel').value;
+  curPolicy=await fetch('/api/v1/policy',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify(curPolicy)}).then(r=>r.json());
+  $('aout').textContent=JSON.stringify(curPolicy,null,2);
+}
+async function liveQueryState(){
+  const body={domain:'navigation',kind:{type:'query_live_state'},intent:'Read live player country state',dry_run:false};
+  const res=await fetch('/api/v1/actions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json());
+  $('aout').textContent=JSON.stringify(res,null,2);
+}
+async function liveOpenView(){
+  const body={domain:'navigation',kind:{type:'open_view',view:$('aview').value.trim()},intent:'Live OpenView (zero mouse)',dry_run:false};
+  const res=await fetch('/api/v1/actions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json());
+  $('aout').textContent=JSON.stringify(res,null,2);
+}
+async function previewOpenView(){
+  const body={domain:'navigation',kind:{type:'open_view',view:$('aview').value.trim()},intent:'Preview OpenView from dashboard',dry_run:true};
+  const res=await fetch('/api/v1/actions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json());
+  $('aout').textContent=JSON.stringify(res,null,2);
+}
+async function previewPing(){
+  const body={domain:'script',kind:{type:'bridge_ping'},intent:'Preview BridgePing handshake',dry_run:true};
+  const res=await fetch('/api/v1/actions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json());
+  $('aout').textContent=JSON.stringify(res,null,2);
+}
+function connectWs(){
+  const proto=location.protocol==='https:'?'wss':'ws';
+  const ws=new WebSocket(`${proto}://${location.host}/ws/events`);
+  ws.onopen=()=>{$('ws-dot').textContent='WS LIVE';$('ws-dot').className='badge ok';};
+  ws.onclose=()=>{$('ws-dot').textContent='WS OFF';$('ws-dot').className='badge warn';};
+  ws.onmessage=ev=>{const cur=$('evout').textContent;$('evout').textContent=ev.data+'\n'+cur.slice(0,4000);};
+}
+init();
+</script>
+</body>
+</html>

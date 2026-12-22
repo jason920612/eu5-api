@@ -1,0 +1,12 @@
+{
+  "name": "EU5 Native API Bridge",
+  "id": "eu5_native_api_bridge",
+  "version": "0.1.0",
+  "short_description": "Invisible 0x0 native engine API bridge for eu5-api.",
+  "supported_game_version": "1.4.*",
+  "tags": [
+    "Utilities"
+  ],
+  "relationships": [],
+  "game_custom_data": {}
+}

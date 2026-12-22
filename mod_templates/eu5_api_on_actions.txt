@@ -1,0 +1,176 @@
+﻿# EU5 Native API SDK v5.2 — Pure Zero-Error Engine-Push Trigger Hooks
+# Emits lightweight (<120B) @@EU5API_EVT JSON with ONLY global date/year getters
+# (test_log loc context in on_action has no ROOT/GetPlayer scope -> 0 error.log lines!).
+# eu5_event_reactor.py hydrates full GetPlayer metrics via poll_script on demand.
+
+monthly_country_pulse = {
+	on_actions = {
+		eu5_api_evt_monthly
+	}
+}
+
+on_war_declared = {
+	on_actions = {
+		eu5_api_evt_war_declared
+	}
+}
+
+on_civil_war_start = {
+	on_actions = {
+		eu5_api_evt_civil_war_start
+	}
+}
+
+on_civil_war_won = {
+	on_actions = {
+		eu5_api_evt_civil_war_won
+	}
+}
+
+on_location_changed_owner = {
+	on_actions = {
+		eu5_api_evt_location_owner
+	}
+}
+
+on_parliament_started = {
+	on_actions = {
+		eu5_api_evt_parliament_started
+	}
+}
+
+on_parliament_passed = {
+	on_actions = {
+		eu5_api_evt_parliament_passed
+	}
+}
+
+on_colonial_charter_finished = {
+	on_actions = {
+		eu5_api_evt_charter_finished
+	}
+}
+
+on_ruler_death = {
+	on_actions = {
+		eu5_api_evt_ruler_death
+	}
+}
+
+eu5_api_evt_monthly = {
+	effect = {
+		if = {
+			limit = { is_human = yes }
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"monthly_pulse\",\"date\":\"[GetDateString]\",\"year\":[GetCurrentYear]}"
+			}
+		}
+	}
+}
+
+eu5_api_evt_war_declared = {
+	effect = {
+		if = {
+			limit = {
+				OR = {
+					scope:actor ?= { is_human = yes }
+					scope:recipient ?= { is_human = yes }
+				}
+			}
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"war_declared\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}
+
+eu5_api_evt_civil_war_start = {
+	effect = {
+		if = {
+			limit = { is_human = yes }
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"civil_war_start\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}
+
+eu5_api_evt_civil_war_won = {
+	effect = {
+		if = {
+			limit = { is_human = yes }
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"civil_war_won\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}
+
+eu5_api_evt_location_owner = {
+	effect = {
+		if = {
+			limit = {
+				OR = {
+					scope:winner ?= { is_human = yes }
+					scope:loser ?= { is_human = yes }
+				}
+			}
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"location_owner_changed\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}
+
+eu5_api_evt_parliament_started = {
+	effect = {
+		if = {
+			limit = { is_human = yes }
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"parliament_started\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}
+
+eu5_api_evt_parliament_passed = {
+	effect = {
+		if = {
+			limit = { is_human = yes }
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"parliament_passed\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}
+
+eu5_api_evt_charter_finished = {
+	effect = {
+		if = {
+			limit = { is_human = yes }
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"charter_finished\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}
+
+eu5_api_evt_ruler_death = {
+	effect = {
+		if = {
+			limit = { is_human = yes }
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"ruler_death\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}

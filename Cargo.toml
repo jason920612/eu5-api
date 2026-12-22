@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/eu5-core",
+    "crates/eu5-parser",
+    "crates/eu5-knowledge",
+    "crates/eu5-state",
+    "crates/eu5-bridge",
+    "crates/eu5-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["eu5-api"]
+
+[workspace.dependencies]
+anyhow = "1"
+axum = { version = "0.7", features = ["ws", "json", "macros"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+notify = "6"
+once_cell = "1"
+parking_lot = "0.12"
+rayon = "1"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+eu5-core = { path = "crates/eu5-core" }
+eu5-parser = { path = "crates/eu5-parser" }
+eu5-knowledge = { path = "crates/eu5-knowledge" }
+eu5-state = { path = "crates/eu5-state" }
+eu5-bridge = { path = "crates/eu5-bridge" }

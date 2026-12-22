@@ -1,0 +1,34 @@
+# Build artifacts
+target/
+Cargo.lock.bak
+
+# Runtime state, logs & local configs
+data/
+scratch/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.eu5
+*.png
+
+# Secrets & local key pointers
+.env
+.env.*
+*key*.txt
+openrouter_key.txt
+*.pem
+*.pfx
+*.ppk
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
