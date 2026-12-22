@@ -456,6 +456,7 @@ def main() -> int:
     recent_recoveries: collections.deque[float] = collections.deque()
     menu_stuck_since: float | None = None
     active_expected_tag = args.expected_tag.strip().upper()
+    was_in_game = False
 
     log(
         f"STARTED api={args.api_base} interval={args.check_interval}s "
@@ -485,8 +486,23 @@ def main() -> int:
                         log(f"Auto-latched expected_tag={active_expected_tag}")
                     want_tag = active_expected_tag
                     if want_tag and got_tag and got_tag != want_tag:
-                        log(f"SAFETY ABORT: active tag={got_tag} != expected_tag={want_tag}; refusing to run reactor!")
-                        stop_reactor(proc_holder)
+                        if was_in_game:
+                            log(
+                                f"IN_GAME_TAG_CHANGE: {want_tag} -> {got_tag}; "
+                                f"updating expected_tag and keeping reactor running."
+                            )
+                            append_incident({
+                                "ts": utc_now(),
+                                "event": "in_game_tag_change",
+                                "old_tag": want_tag,
+                                "new_tag": got_tag,
+                                "date": ov.get("date"),
+                            })
+                            active_expected_tag = got_tag
+                            ensure_reactor(args, proc_holder)
+                        else:
+                            log(f"SAFETY ABORT: active tag={got_tag} != expected_tag={want_tag}; refusing to run reactor!")
+                            stop_reactor(proc_holder)
                     elif is_game_over_overview(ov):
                         log(
                             f"GAME_OVER_DETECTED: tag={got_tag} date={ov.get('date')} owned_locations=0; "
@@ -503,8 +519,10 @@ def main() -> int:
                         })
                         return 0
                     else:
+                        was_in_game = True
                         ensure_reactor(args, proc_holder)
                 else:
+                    was_in_game = False
                     if menu_stuck_since is None:
                         menu_stuck_since = time.monotonic()
                     elif (time.monotonic() - menu_stuck_since) >= 45.0:
@@ -537,6 +555,7 @@ def main() -> int:
                 time.sleep(args.check_interval)
                 continue
             menu_stuck_since = None
+            was_in_game = False
 
             now = time.monotonic()
             while recent_recoveries and (now - recent_recoveries[0]) > args.window_sec:

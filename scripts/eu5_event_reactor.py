@@ -370,6 +370,40 @@ def save_campaign_memory(tag: str, mem: dict[str, Any]) -> None:
     p.write_text(json.dumps(mem, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def migrate_campaign_memory(old_tag: str, new_tag: str, date_lbl: str = "") -> None:
+    old_u = str(old_tag or "").strip().upper()
+    new_u = str(new_tag or "").strip().upper()
+    if not old_u or not new_u or old_u == new_u:
+        return
+    old_p = _memory_path(old_u)
+    if not old_p.exists():
+        return
+    old_mem = load_campaign_memory(old_u)
+    new_p = _memory_path(new_u)
+    if new_p.exists():
+        new_mem = load_campaign_memory(new_u)
+        if not old_mem.get("history") and new_mem.get("history"):
+            return
+        merged_ms = list(dict.fromkeys((old_mem.get("milestones") or []) + (new_mem.get("milestones") or [])))
+        merged_hist = ((old_mem.get("history") or []) + (new_mem.get("history") or []))[-6:]
+        summary = str(old_mem.get("rolling_summary") or new_mem.get("rolling_summary") or "")
+    else:
+        merged_ms = list(old_mem.get("milestones") or [])
+        merged_hist = (old_mem.get("history") or [])[-6:]
+        summary = str(old_mem.get("rolling_summary") or "")
+    marker = f"{date_lbl}: TAG_CHANGE:{old_u}->{new_u}" if date_lbl else f"TAG_CHANGE:{old_u}->{new_u}"
+    if marker not in merged_ms:
+        merged_ms.append(marker)
+    migrated = {
+        "tag": new_u,
+        "rolling_summary": summary,
+        "milestones": merged_ms[-12:],
+        "history": merged_hist,
+    }
+    save_campaign_memory(new_u, migrated)
+    print(f"[MEMORY] Migrated campaign memory {old_u} -> {new_u} (history={len(merged_hist)}, milestones={len(migrated['milestones'])})", flush=True)
+
+
 def _snapshot_state_brief(ov: dict[str, Any], strat: dict[str, Any]) -> dict[str, Any]:
     return {
         "gov": str(ov.get("gov_type") or ""),
@@ -572,6 +606,7 @@ def execute_brain_action(
             if osc == 200:
                 new_tag = str(new_ov.get("tag") or "").upper()
                 if new_tag and new_tag != old_tag:
+                    migrate_campaign_memory(old_tag, new_tag, str(new_ov.get("date") or ""))
                     milestone = f"eu5_{new_tag.lower()}_formed_{year}"
                     return f"FORM_COUNTRY:{old_tag}->{new_tag}", milestone
         return f"form:{fid}({res.get('status')},+{ed}e)", ""
@@ -720,6 +755,7 @@ def run_reactor(
         "expansion_auto_on": None,
         "aristo_pushes": 0,
         "centr_pushes": 0,
+        "last_active_tag": "",
     }
     recent_actions: list[str] = []
     cached_ov: dict[str, Any] = {}
@@ -887,6 +923,11 @@ def run_reactor(
         road_cands: list[str] = []
         cap_tag = str(cached_ov.get("capital_tag") or "")
         my_tag = str(cached_ov.get("tag") or "EU5").upper()
+        prev_tag = str(state_flags.get("last_active_tag") or "").upper()
+        if prev_tag and my_tag and my_tag != "EU5" and prev_tag != my_tag:
+            migrate_campaign_memory(prev_tag, my_tag, str(cached_ov.get("date") or ""))
+        if my_tag and my_tag != "EU5":
+            state_flags["last_active_tag"] = my_tag
         if cap_tag:
             dsc, ldet = api("GET", f"/api/v1/live/location/{cap_tag}")
             if dsc == 200:
