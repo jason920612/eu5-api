@@ -1,24 +1,22 @@
-"""Pure Model-Driven Event-Driven EU5 Autonomous Speed-5 Commander (SDK v5.3).
+"""Event-driven EU5 commander. Local decisions by default, optional OpenRouter.
 
 Consumes native EU5 engine-push events streamed over SSE (/api/v1/stream):
   eu5_api_on_actions.txt -> test_log(eu5_api) -> eu5_api_sdk.log -> watcher.rs (25ms) -> SSE
 
-ZERO hardcoded strategy thresholds, phase gates, or cabinet/war overrides.
-All strategic actions and automation toggles are decided solely by
-`google/gemini-decision-2` via OpenRouter Decisions API using the >= 50% rule.
-
-Python retains only thin runtime infrastructure:
+Runtime controls:
 - SSE event loop & 20s stall-only heartbeat watchdog
 - error.log spike circuit breaker (--max-err-delta)
 - Periodic checkpoint saves (--save-every) & decade_report.json writer
 - Live user override forwarding via data/agent_directive.json
 
 Usage:
-    python scripts/eu5_event_reactor.py --mode daemon --use-gemini --gemini-model google/gemini-decision-2 --heartbeat-sec 20 --save-every 10 --max-err-delta 60
+    python scripts/eu5_event_reactor.py --mode daemon --brain local
 """
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from contextlib import contextmanager
 import http.client
 import json
 import os
@@ -33,21 +31,27 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from eu5_gemini_brain import DEFAULT_MODEL as GEMINI_DEFAULT_MODEL, decide_with_gemini  # noqa: E402
-
+# A deliberate halt is distinct from a dropped stream or a crashed game.
+EXIT_HALTED = 20
+PARENT_STOPPED = threading.Event()
+DECISION_EVENTS = {
+    "war_declared", "civil_war_start", "civil_war_won", "ruler_death", "location_owner_changed",
+    "charter_finished", "parliament_started", "parliament_passed", "colonial_charter_failed",
+    "parliament_failed", "war_ended", "revolt_start", "bankruptcy", "country_formed",
+}
 BASE = os.environ.get("EU5_API_BASE", "http://127.0.0.1:7555")
-LOGS_DIR = pathlib.Path.home() / "Documents" / "Paradox Interactive" / "Europa Universalis V" / "logs"
-EVENT_LOG = REPO_ROOT / "data" / "ono_event_log.jsonl"
-DIRECTIVE_PATH = REPO_ROOT / "data" / "agent_directive.json"
-DECADE_REPORT_PATH = REPO_ROOT / "data" / "decade_report.json"
-BRAIN_DECISION_LOG = REPO_ROOT / "data" / "ono_brain_decisions.jsonl"
+DATA_DIR = pathlib.Path(os.environ.get("EU5_AGENT_DATA_DIR") or REPO_ROOT / "data").resolve()
+EU5_USER_DIR = pathlib.Path(os.environ.get("EU5_USER_DATA_DIR") or pathlib.Path.home() / "Documents" / "Paradox Interactive" / "Europa Universalis V").resolve()
+LOGS_DIR = EU5_USER_DIR / "logs"
+EVENT_LOG = DATA_DIR / "ono_event_log.jsonl"
+DIRECTIVE_PATH = DATA_DIR / "agent_directive.json"
+DECADE_REPORT_PATH = DATA_DIR / "decade_report.json"
+BRAIN_DECISION_LOG = pathlib.Path(os.environ.get("EU5_LOCAL_DECISION_LOG") or DATA_DIR / "ono_brain_decisions.jsonl")
 
 CORE_SYSTEMS = [
     "trade",
@@ -70,6 +74,14 @@ CORE_SYSTEMS = [
 CASH_DRAIN_SYSTEMS = ["subsidizebuildings", "buildings", "expandbuildings", "expandrgo", "rgo"]
 SAFE_SURPLUS_SYSTEMS = ["rgo", "buildings"]
 EXPANSION_SYSTEMS = ["colonies", "exploration", "armybuilder", "navybuilder", "replaceadmirals"]
+
+
+def add_brain_options(parser: argparse.ArgumentParser) -> None:
+    select = parser.add_mutually_exclusive_group()
+    select.add_argument("--brain", choices=("local", "gemini", "off"), default="local")
+    select.add_argument("--use-gemini", dest="brain", action="store_const", const="gemini")
+    select.add_argument("--no-gemini", dest="brain", action="store_const", const="off")
+    parser.add_argument("--gemini-model", default="google/gemini-decision-2")
 
 
 _HTTP_TLS = threading.local()
@@ -103,7 +115,7 @@ def _reset_conn() -> None:
         _HTTP_TLS.conn = None
 
 
-def api(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 20.0) -> tuple[int, dict[str, Any]]:
+def api(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 20.0) -> tuple[int, Any]:
     """HTTP/1.1 Keep-Alive client (reuses 1 socket per thread; retries transient WinError 10055)."""
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Connection": "keep-alive"}
@@ -158,21 +170,44 @@ def debug_log_bytes() -> int:
 
 
 def load_directive() -> dict[str, Any]:
-    if not DIRECTIVE_PATH.exists():
-        return {}
+    if PARENT_STOPPED.is_set():
+        return {"stop": True}
     try:
-        data = json.loads(DIRECTIVE_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        data = json.loads(DIRECTIVE_PATH.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError("expected an object")
+        return data
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        print(f"[DIRECTIVE] Cannot read {DIRECTIVE_PATH}: {exc}. Suspending automation.", flush=True)
+        return {"pause": True}
 
 
 def save_directive(d: dict[str, Any]) -> None:
     DIRECTIVE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    DIRECTIVE_PATH.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pending = DIRECTIVE_PATH.with_suffix(".tmp")
+    pending.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pending.replace(DIRECTIVE_PATH)
+
+
+def blocked_by_directive(kind: dict[str, Any], directive: dict[str, Any]) -> bool:
+    action = kind.get("type")
+    system = str(kind.get("system") or "").lower() if action == "set_automated_system" and kind.get("activate") else ""
+    return (
+        (not directive.get("auto_war", True) and (action == "declare_war" or system == "diplomacy"))
+        or (not directive.get("auto_colonize", True) and (action == "create_colonial_charter" or system in ("colonies", "exploration")))
+    )
 
 
 def submit_action(domain: str, kind: dict[str, Any], intent: str) -> dict[str, Any]:
+    directive = load_directive()
+    stopping = directive.get("stop") or directive.get("pause")
+    if blocked_by_directive(kind, directive) or (stopping and not (
+        (kind.get("type") == "control_time" and kind.get("pause") is True)
+        or (kind.get("type") == "set_auto_event" and kind.get("enabled") is False)
+    )):
+        return {"status": "blocked_by_directive"}
     _, res = api(
         "POST",
         "/api/v1/actions",
@@ -187,7 +222,14 @@ def submit_action(domain: str, kind: dict[str, Any], intent: str) -> dict[str, A
     return res
 
 
-def pause_and_save(snap_name: str, reason: str) -> tuple[dict[str, Any], int]:
+def confirmed_snapshot(result: dict[str, Any]) -> str:
+    ack = result.get("ack_payload") or {}
+    if result.get("status") != "executed_acked" or ack.get("ok") is False:
+        return ""
+    return str(ack.get("name") or (result.get("compiled") or {}).get("snapshot_name") or "")
+
+
+def pause_and_save(snap_name: str, reason: str, *, auto_resume: bool = True) -> tuple[dict[str, Any], int]:
     eb = error_log_lines()
     submit_action("script", {"type": "set_auto_event", "enabled": False}, f"Suspend auto-resume for save: {reason}")
     try:
@@ -196,7 +238,8 @@ def pause_and_save(snap_name: str, reason: str) -> tuple[dict[str, Any], int]:
         sres = submit_action("script", {"type": "save_snapshot", "name": snap_name}, reason)
         time.sleep(0.8)
     finally:
-        submit_action("script", {"type": "set_auto_event", "enabled": True}, "Restore auto-resume after save")
+        if auto_resume:
+            submit_action("script", {"type": "set_auto_event", "enabled": True}, "Restore auto-resume after save")
     return sres, error_log_lines() - eb
 
 
@@ -229,8 +272,155 @@ def force_cabinet_action(action_id: str, reason: str) -> dict[str, Any]:
 
 def is_game_over_overview(ov: dict[str, Any]) -> bool:
     tag = str(ov.get("tag") or "").strip()
-    locs = str(ov.get("owned_locations") or "").strip()
+    locs = str(ov.get("owned_locations", "")).strip()
     return bool(tag) and locs == "0"
+
+
+class ReactorHalt(Exception):
+    """Do not restart an unattended session after this condition."""
+
+
+def recent_records(limit: int) -> list[dict[str, Any]]:
+    code, rows = api("GET", f"/api/v1/events/recent?limit={limit}", timeout=3.0)
+    if code != 200 or not isinstance(rows, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get("id"), int) for row in rows
+    ):
+        raise ReactorHalt("Cannot verify recent game events")
+    return rows  # The server returns newest first.
+
+
+class DialogCursor:
+    """Catch GUI events queued while a synchronous bridge action is in flight."""
+
+    def __init__(self) -> None:
+        rows = recent_records(1)
+        self.latest = rows[0]["id"] if rows else 0
+        self.lock = threading.Lock()
+        self.halted = False
+
+    def collect(self) -> list[dict[str, Any]]:
+        rows = recent_records(24)
+        if len(rows) == 24 and rows[-1]["id"] > self.latest + 1:
+            rows = recent_records(300)
+        if (rows[0]["id"] if rows else 0) < self.latest:
+            raise ReactorHalt("Game event history changed during session")
+        if len(rows) == 300 and rows[-1]["id"] > self.latest + 1:
+            raise ReactorHalt("Unverified gap in game event history")
+        batch = []
+        for row in reversed(rows):
+            if row["id"] <= self.latest:
+                continue
+            self.latest = row["id"]
+            if row.get("source") == "bridge" and row.get("event_type") == "dialog_opened":
+                payload = row.get("payload_json")
+                batch.append(payload if isinstance(payload, dict) else {})
+        return batch
+
+    def check(self, ov: dict[str, Any], opened: dict[str, Any] | None = None) -> None:
+        with self.lock:
+            if self.halted:
+                raise ReactorHalt("PENDING_DIALOG")
+            batch = self.collect()
+            if opened is None and not batch and not dialog_visible(ov):
+                return
+            self.halted = True
+            # Pause first. Other windows from the same GUI update can be logged
+            # while waiting for the pause ACK. Each DB id is consumed only once.
+            submit_action("time", {"type": "control_time", "pause": True}, "Dialog requires player confirmation")
+            try:
+                batch.extend(self.collect())
+            except ReactorHalt as exc:
+                print(f"[DIALOG] Unable to check for additional windows: {exc}", flush=True)
+            if opened is not None and opened not in batch:
+                batch.append(opened)
+            check_dialog(ov, batch)
+
+
+def dialog_options(payload: dict[str, Any]) -> list[str]:
+    options = payload.get("options")
+    if isinstance(options, str):
+        options = [name.strip() for name in options.split(",", 24)]
+    if not isinstance(options, list):
+        return []
+    return [option for option in options[:24] if isinstance(option, str)
+            and re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*", option) and len(option) <= 120]
+
+
+def dialog_actions(window: str, target: str, options: list[str]) -> list[dict[str, Any]]:
+    if target == "message":
+        allowed = ("accept", "decline") if window == "message" else ("accept",)
+        choices = ["accept" if option == "default" else option for option in options]
+        choices = [option for option in choices if option in allowed]
+    elif target == "event":
+        choices = options
+    else:
+        return []
+    return [{"method": "POST", "path": "/api/v1/dialog/select", "body": {"target": target, "option": option}}
+            for option in dict.fromkeys(choices)]
+
+
+def dialog_visible(ov: dict[str, Any]) -> bool:
+    # A fresh load sets is_paused_by_game even with no window open.
+    return (str(ov.get("is_showing_dialog")).lower() in ("1", "true", "yes")
+            or bool(ov.get("dialog") or ov.get("pending_events")))
+
+
+def dialog_record(ov: dict[str, Any], opened: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload = opened if opened is not None else ov.get("dialog")
+    if not isinstance(payload, dict):
+        payload = {}
+    window = str(payload.get("window") or "unknown")[:40]
+    target = payload.get("target")
+    if target not in ("message", "event"):
+        if window in ("message", "battle", "expedition_message_popup"):
+            target = "message"
+        elif window in ("standard", "expedition", "age", "omen"):
+            target = "event"
+        else:
+            target = ""
+    options = dialog_options(payload)
+    pending = {key: ov.get(key) for key in ("tag", "date", "is_showing_dialog", "is_paused", "is_paused_by_game", "is_paused_by_player")}
+    pending.update({
+        "event": "dialog_opened" if opened is not None else "dialog_detected",
+        "tag": ov.get("tag") or payload.get("tag"),
+        "date": payload.get("date") or ov.get("date"),
+        "window": window,
+        "title": str(payload.get("title") or "")[:512],
+        "event_key": str(payload.get("event_key") or "")[:128],
+        "target": target,
+        "options": options,
+        "choices": [
+            {"key": item.get("key") if item.get("key") in options else None,
+             "text": str(item.get("text") or "")[:512]}
+            for item in (payload.get("choices") or [])[:16] if isinstance(item, dict)
+        ],
+        "available_actions": dialog_actions(window, target, options),
+    })
+    return pending
+
+
+def check_dialog(ov: dict[str, Any], batch: list[dict[str, Any]]) -> None:
+    records = [dialog_record(ov, item) for item in batch] or [dialog_record(ov)]
+    # Backwards compatible details for a single window. No per-window selection
+    # is implied by the display title, event key, or event log record.
+    pending = dict(records[0], dialogs=records, count=len(records))
+    pending["warning"] = (
+        "The API targets all matching windows of a type. One accept may apply to multiple "
+        "messages. Review each window in the game before continuing."
+    )
+    if len(records) > 1:
+        pending["available_actions"] = []
+        print(f"[DIALOG] {pending['warning']}", flush=True)
+    path = DATA_DIR / "pending_dialog.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(pending, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        for record in records:
+            append_event_log(compact_event(record["event"], record))
+        print(f"[DIALOG] {len(records)} dialog(s) require player confirmation. See {path}", flush=True)
+    except OSError as exc:
+        print(f"[DIALOG] Cannot write {path}: {exc}", flush=True)
+    raise ReactorHalt("PENDING_DIALOG")
 
 
 def is_in_confederation(strat: dict[str, Any]) -> bool:
@@ -345,7 +535,7 @@ def discover_uncolonized_provs(locs: list[dict[str, Any]], tried_provs: set[str]
 
 def _memory_path(tag: str) -> pathlib.Path:
     safe_tag = re.sub(r"[^A-Za-z0-9_]", "", str(tag or "EU5").upper()) or "EU5"
-    return REPO_ROOT / "data" / f"campaign_memory_{safe_tag}.json"
+    return DATA_DIR / f"campaign_memory_{safe_tag}.json"
 
 
 def load_campaign_memory(tag: str) -> dict[str, Any]:
@@ -379,19 +569,24 @@ def migrate_campaign_memory(old_tag: str, new_tag: str, date_lbl: str = "") -> N
     if not old_p.exists():
         return
     old_mem = load_campaign_memory(old_u)
+    marker = f"{date_lbl}: TAG_CHANGE:{old_u}->{new_u}" if date_lbl else f"TAG_CHANGE:{old_u}->{new_u}"
     new_p = _memory_path(new_u)
     if new_p.exists():
         new_mem = load_campaign_memory(new_u)
+        if marker in new_mem.get("milestones", []):
+            return
         if not old_mem.get("history") and new_mem.get("history"):
             return
-        merged_ms = list(dict.fromkeys((old_mem.get("milestones") or []) + (new_mem.get("milestones") or [])))
-        merged_hist = ((old_mem.get("history") or []) + (new_mem.get("history") or []))[-6:]
+        # The source is the active campaign and contains the latest FORM decision.
+        merged_ms = list(dict.fromkeys((new_mem.get("milestones") or []) + (old_mem.get("milestones") or [])))
+        active = old_mem.get("history") or []
+        earlier = [entry for entry in (new_mem.get("history") or []) if entry not in active]
+        merged_hist = (earlier + active)[-6:]
         summary = str(old_mem.get("rolling_summary") or new_mem.get("rolling_summary") or "")
     else:
         merged_ms = list(old_mem.get("milestones") or [])
         merged_hist = (old_mem.get("history") or [])[-6:]
         summary = str(old_mem.get("rolling_summary") or "")
-    marker = f"{date_lbl}: TAG_CHANGE:{old_u}->{new_u}" if date_lbl else f"TAG_CHANGE:{old_u}->{new_u}"
     if marker not in merged_ms:
         merged_ms.append(marker)
     migrated = {
@@ -429,6 +624,25 @@ def _format_state_delta(before: dict[str, Any], after: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+def compact_event(name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    # Only game facts go to the model. Do not forward arbitrary nested data.
+    allowed = ("year", "tag", "country", "target", "attacker", "defender", "location",
+               "province", "owner", "old_owner", "new_owner", "ruler", "event_id",
+               "title", "event_key", "name", "window", "option", "result", "subject", "reason")
+    entry = {
+        "event": name[:80],
+        "date": str(payload.get("date") or "")[:60],
+        "payload": {
+            key: value[:128] if isinstance(value, str) else value
+            for key in allowed
+            if isinstance(value := payload.get(key), (str, int, float, bool))
+        },
+    }
+    if name == "dialog_opened":
+        entry["payload"]["options"] = dialog_options(payload)
+    return entry
+
+
 def build_brain_context(
     trigger_event: str,
     directive: dict[str, Any],
@@ -441,19 +655,31 @@ def build_brain_context(
     state_building: dict[str, Any],
     context_summary: dict[str, Any] | None = None,
     previous_decisions_context: list[dict[str, Any]] | None = None,
+    recent_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
         "trigger_event": trigger_event,
+        "recent_events": (recent_events or [])[-12:],
+        "dialog": ov.get("dialog") or strat.get("dialog"),
+        "pending_events": ov.get("pending_events") or strat.get("pending_events") or [],
+        "available_actions": ov.get("available_actions") or strat.get("available_actions") or [],
         "state_building": state_building,
         "context_summary": context_summary or {},
         "previous_decisions_context": (previous_decisions_context or [])[-6:],
         "directive": {
             "focus": directive.get("focus"),
             "target_country": directive.get("target_country"),
+            "auto_war": directive.get("auto_war", True),
+            "auto_colonize": directive.get("auto_colonize", True),
+            "experimental_actions": directive.get("experimental_actions") is True,
         },
         "overview": {
             "tag": ov.get("tag"),
             "date": ov.get("date"),
+            "is_showing_dialog": ov.get("is_showing_dialog"),
+            "is_paused": ov.get("is_paused"),
+            "is_paused_by_game": ov.get("is_paused_by_game"),
+            "is_paused_by_player": ov.get("is_paused_by_player"),
             "gold": ov.get("gold"),
             "income": ov.get("income"),
             "est_trade_tax": ov.get("est_trade_tax"),
@@ -463,6 +689,14 @@ def build_brain_context(
             "locs": ov.get("owned_locations"),
             "levy_power": ov.get("levy_power"),
             "army_size": ov.get("army_size"),
+            "navy_size": ov.get("navy_size"),
+            "manpower": ov.get("manpower"),
+            "max_manpower": ov.get("max_manpower"),
+            "war_exhaustion": ov.get("war_exhaustion"),
+            "inflation": ov.get("inflation"),
+            "prestige": ov.get("prestige"),
+            "active_disasters": ov.get("active_disasters") or strat.get("active_disasters") or [],
+            "active_constructions": ov.get("active_constructions") or strat.get("active_constructions") or [],
             "my_army_levy_size": ov.get("my_army_levy_size"),
             "my_defensive_alliance_strength": ov.get("my_defensive_alliance_strength"),
             "diplomats": ov.get("diplomats"),
@@ -606,7 +840,8 @@ def execute_brain_action(
             if osc == 200:
                 new_tag = str(new_ov.get("tag") or "").upper()
                 if new_tag and new_tag != old_tag:
-                    migrate_campaign_memory(old_tag, new_tag, str(new_ov.get("date") or ""))
+                    # consult_brain commits the FORM decision before migrating the window.
+                    state_flags["formed_overview"] = new_ov
                     milestone = f"eu5_{new_tag.lower()}_formed_{year}"
                     return f"FORM_COUNTRY:{old_tag}->{new_tag}", milestone
         return f"form:{fid}({res.get('status')},+{ed}e)", ""
@@ -696,25 +931,74 @@ def execute_brain_action(
 
 def apply_model_toggles(toggles: dict[str, Any], state_flags: dict[str, Any]) -> list[str]:
     acts: list[str] = []
+    def set_systems(systems: list[str], activate: bool) -> bool:
+        for name in systems:
+            result = submit_action("economy", {"type": "set_automated_system", "system": name,
+                                               "activate": activate}, f"Model {name}={activate}")
+            if result.get("status") != "executed_acked":
+                acts.append(f"toggle_failed:{name}={result.get('status')}")
+                return False
+        return True
+
     if "save_treasury" in toggles:
         want_save = bool(toggles["save_treasury"])
         if want_save != state_flags.get("cash_saver_on"):
-            if want_save:
-                for sys_name in CASH_DRAIN_SYSTEMS:
-                    submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": False}, f"Model saver OFF {sys_name}")
+            if set_systems(CASH_DRAIN_SYSTEMS if want_save else SAFE_SURPLUS_SYSTEMS, not want_save):
+                state_flags["cash_saver_on"] = want_save
+                acts.append(f"toggle:save_treasury={want_save}")
             else:
-                for sys_name in SAFE_SURPLUS_SYSTEMS:
-                    submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": True}, f"Model surplus ON {sys_name}")
-            state_flags["cash_saver_on"] = want_save
-            acts.append(f"toggle:save_treasury={want_save}")
+                state_flags["cash_saver_on"] = None
     if "enable_expansion_automation" in toggles:
         want_exp = bool(toggles["enable_expansion_automation"])
         if want_exp != state_flags.get("expansion_auto_on"):
-            for sys_name in EXPANSION_SYSTEMS:
-                submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": want_exp}, f"Model expansion_auto={want_exp} {sys_name}")
-            state_flags["expansion_auto_on"] = want_exp
-            acts.append(f"toggle:expansion_auto={want_exp}")
+            if set_systems(EXPANSION_SYSTEMS, want_exp):
+                state_flags["expansion_auto_on"] = want_exp
+                acts.append(f"toggle:expansion_auto={want_exp}")
+            else:
+                state_flags["expansion_auto_on"] = None
     return acts
+
+
+def sync_native_directives(directive: dict[str, Any], state_flags: dict[str, Any]) -> None:
+    """Disable previously enabled native automation when the player opts out."""
+    for option, systems in (("auto_war", ("diplomacy",)), ("auto_colonize", ("colonies", "exploration"))):
+        enabled = bool(directive.get(option, True))
+        if state_flags.get(option) == enabled:
+            continue
+        if not enabled:
+            for system in systems:
+                result = submit_action("economy", {"type": "set_automated_system", "system": system, "activate": False}, f"Disable per {option}")
+                if result.get("status") != "executed_acked":
+                    raise ReactorHalt(f"Cannot disable {system} per {option}")
+        if option == "auto_colonize":
+            state_flags["expansion_auto_on"] = None
+        state_flags[option] = enabled
+
+
+@contextmanager
+def automation_policy(pause_on_exit: bool, stopping: threading.Event):
+    orig_code, orig_pol = api("GET", "/api/v1/policy")
+    if orig_code != 200 or not orig_pol.get("level"):
+        raise RuntimeError(f"eu5-api unreachable: {orig_pol}")
+    p3 = dict(orig_pol, level="l3_full_auto", confirm_high_risk=False)
+    try:
+        code, active = api("PUT", "/api/v1/policy", p3)
+        if code != 200 or active != p3:
+            raise ReactorHalt(f"Policy change failed (HTTP {code})")
+        completed = False
+        try:
+            yield
+            completed = True
+        finally:
+            stopping.set()
+            if pause_on_exit or not completed:
+                submit_action("script", {"type": "set_auto_event", "enabled": False}, "Disable auto-resume on exit")
+                submit_action("time", {"type": "control_time", "pause": True}, "Pause on reactor exit")
+    finally:
+        code, restored = api("PUT", "/api/v1/policy", orig_pol)
+        if code != 200 or restored != orig_pol:
+            raise ReactorHalt(f"Could not restore original policy (HTTP {code})")
+        print(f"[REACTOR] Restored original policy {orig_pol['level']}", flush=True)
 
 
 def run_reactor(
@@ -724,23 +1008,16 @@ def run_reactor(
     max_err_delta: int,
     pause_on_exit: bool,
     heartbeat_sec: float,
-    use_gemini: bool,
+    brain: str,
     gemini_model: str,
     brain_every_months: int,
+    native_setup: bool = True,
 ) -> int:
-    orig_code, orig_pol = api("GET", "/api/v1/policy")
-    if orig_code != 200:
-        raise RuntimeError(f"eu5-api unreachable: {orig_pol}")
-
-    p3 = dict(orig_pol)
-    p3["level"] = "l3_full_auto"
-    p3["confirm_high_risk"] = False
-    api("PUT", "/api/v1/policy", p3)
-
-    submit_action("script", {"type": "set_auto_event", "enabled": True}, "Enable 4-window auto-event")
-    for sys_name in CORE_SYSTEMS:
-        submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": True}, f"Enable core {sys_name}")
-
+    initial = load_directive()
+    if initial.get("stop") or initial.get("pause"):
+        print("[REACTOR] Start suppressed by player directive", flush=True)
+        return EXIT_HALTED
+    auto_resume = brain != "local"
     last_err = error_log_lines()
     monthly_count = 0
     last_save_year = 0
@@ -758,6 +1035,7 @@ def run_reactor(
         "last_active_tag": "",
     }
     recent_actions: list[str] = []
+    recent_events: deque[dict[str, Any]] = deque(maxlen=12)
     cached_ov: dict[str, Any] = {}
     cached_locs: list[dict[str, Any]] = []
     cached_strat: dict[str, Any] = {}
@@ -765,20 +1043,20 @@ def run_reactor(
     wake_payload: dict[str, Any] = {}
     t_start = time.time()
 
-    brain_label = gemini_model if use_gemini else "disabled"
+    brain_label = gemini_model if brain == "gemini" else brain
     print(
-        f"[REACTOR START] mode={mode} pure_model=True selection=argmax_choice+50pct_noul dynamic_candidates=True "
+        f"[REACTOR START] mode={mode} "
         f"brain={brain_label} brain_every={brain_every_months}m heartbeat={heartbeat_sec:.0f}s save_every={save_every}y "
         f"err={last_err} dbg={debug_log_bytes()}B",
         flush=True,
     )
 
     hb_lock = threading.Lock()
+    stopping = threading.Event()
     hb_state: dict[str, Any] = {
         "last_evt_ts": time.monotonic(),
         "paused_by_directive": False,
         "in_cycle": False,
-        "stop": False,
         "stall_payload": None,
         "resp": None,
         "unpause_attempts": 0,
@@ -803,16 +1081,31 @@ def run_reactor(
                 except Exception:
                     pass
 
-        while True:
-            time.sleep(3.0)
+        while not stopping.wait(0.5):
+            directive = load_directive()
+            if directive.get("stop"):
+                abort_stream({"reason": "DIRECTIVE_STOP"})
+                return
             with hb_lock:
-                if hb_state["stop"]:
-                    return
-                if hb_state["paused_by_directive"] or hb_state["in_cycle"]:
+                if hb_state["in_cycle"]:
                     continue
+                paused = bool(directive.get("pause"))
+                changed = paused != hb_state["paused_by_directive"]
+                hb_state["paused_by_directive"] = paused
                 silence = time.monotonic() - hb_state["last_evt_ts"]
-                if silence < heartbeat_sec:
-                    continue
+            if changed:
+                if paused:
+                    submit_action("script", {"type": "set_auto_event", "enabled": False}, "Disable auto-resume during directive pause")
+                    submit_action("time", {"type": "control_time", "pause": True}, "Pause per directive")
+                    if mode == "watch":
+                        abort_stream({"reason": "DIRECTIVE_PAUSE"})
+                        return
+                else:
+                    if auto_resume:
+                        submit_action("script", {"type": "set_auto_event", "enabled": True}, "Restore auto-resume")
+                    # Check the current dialog and game status before unpausing below.
+            if paused or (not changed and silence < heartbeat_sec):
+                continue
             sc_h, st_h = api("GET", "/api/v1/game/status", timeout=12.0)
             ov_h = (st_h.get("overview") or {}) if sc_h == 200 else {}
             running_h = bool(st_h.get("eu5_running", False)) if sc_h == 200 else False
@@ -849,9 +1142,15 @@ def run_reactor(
                 return
             with hb_lock:
                 hb_state["non_ingame_streak"] = 0
-                if hb_state["in_cycle"] or hb_state["paused_by_directive"]:
+                if stopping.is_set() or hb_state["in_cycle"] or hb_state["paused_by_directive"]:
                     continue
                 attempts = hb_state["unpause_attempts"]
+            try:
+                if dialogs:
+                    dialogs.check(ov_h)
+            except ReactorHalt as exc:
+                abort_stream({"reason": str(exc), "safety_stop": True, "tag": ov_h.get("tag"), "date": ov_h.get("date")})
+                return
             if is_game_over_overview(ov_h):
                 abort_stream({
                     "reason": "GAME_OVER",
@@ -862,18 +1161,24 @@ def run_reactor(
                     "err": error_log_lines(),
                 })
                 return
+            if directive.get("pause"):
+                continue
             if is_paused_h == "1":
                 if attempts < 5:
                     with hb_lock:
                         hb_state["unpause_attempts"] += 1
                         attempts = hb_state["unpause_attempts"]
-                    api("POST", "/api/v1/dialog/select", {"target": "message", "option": "accept"}, timeout=8.0)
-                    time.sleep(0.4)
-                    api("POST", "/api/v1/dialog/select", {"target": "event", "option": "first"}, timeout=8.0)
-                    time.sleep(0.4)
+                    if auto_resume:
+                        api("POST", "/api/v1/dialog/select", {"target": "message", "option": "accept"}, timeout=8.0)
+                        time.sleep(0.4)
+                        api("POST", "/api/v1/dialog/select", {"target": "event", "option": "default"}, timeout=8.0)
+                        time.sleep(0.4)
+                    with hb_lock:
+                        if stopping.is_set() or hb_state["in_cycle"]:
+                            continue
                     submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Heartbeat auto-dismiss & unpause")
                     print(
-                        f"[HEARTBEAT] Silence {silence:.0f}s (paused, dialog={is_dialog_h}, attempt={attempts}/5) -> auto-dismissed hidden dialogs & unpaused",
+                        f"[HEARTBEAT] Silence {silence:.0f}s (paused, dialog={is_dialog_h}, attempt={attempts}/5) -> requested resume",
                         flush=True,
                     )
                     continue
@@ -899,14 +1204,15 @@ def run_reactor(
                 })
                 return
 
-    hb_thread = threading.Thread(target=heartbeat_loop, name="eu5-heartbeat", daemon=True)
-    hb_thread.start()
-
-    def refresh_overview_bundle(need_strat: bool = False) -> None:
+    def refresh_overview_bundle(need_strat: bool = False, opened: dict[str, Any] | None = None) -> None:
         nonlocal cached_ov, cached_locs, cached_strat
         osc, ov = api("GET", "/api/v1/live/overview")
         if osc == 200:
             cached_ov = ov
+        if dialogs:
+            dialogs.check(cached_ov, opened)
+        if brain == "local" and osc != 200:
+            raise ReactorHalt("Cannot refresh game state")
         if need_strat:
             lsc, ldata = api("GET", "/api/v1/live/locations?limit=20")
             if lsc == 200:
@@ -914,12 +1220,17 @@ def run_reactor(
             ssc, sdata = api("GET", "/api/v1/live/strategic")
             if ssc == 200:
                 cached_strat = sdata
+            elif brain == "local":
+                raise ReactorHalt("Cannot refresh strategic state")
 
     def consult_brain(trigger_event: str, directive: dict[str, Any], year: int) -> tuple[list[str], str]:
-        if not use_gemini:
+        nonlocal cached_ov
+        if brain == "off":
             return [], ""
         refresh_overview_bundle(need_strat=True)
-        uncol = discover_uncolonized_provs(cached_locs, tried_provs, max_scan=12)
+        if dialogs:
+            dialogs.check(cached_ov)
+        uncol = discover_uncolonized_provs(cached_locs, tried_provs, max_scan=12) if brain == "gemini" else []
         road_cands: list[str] = []
         cap_tag = str(cached_ov.get("capital_tag") or "")
         my_tag = str(cached_ov.get("tag") or "EU5").upper()
@@ -928,7 +1239,7 @@ def run_reactor(
             migrate_campaign_memory(prev_tag, my_tag, str(cached_ov.get("date") or ""))
         if my_tag and my_tag != "EU5":
             state_flags["last_active_tag"] = my_tag
-        if cap_tag:
+        if brain == "gemini" and cap_tag:
             dsc, ldet = api("GET", f"/api/v1/live/location/{cap_tag}")
             if dsc == 200:
                 for nl in ldet.get("neighbor_locations", []):
@@ -965,13 +1276,30 @@ def run_reactor(
             uncol, road_cands, recent_actions, sb_summary,
             context_summary=ctx_summary,
             previous_decisions_context=hist[-6:],
+            recent_events=list(recent_events),
         )
         try:
-            dec = decide_with_gemini(ctx, model=gemini_model, timeout=15.0)
+            if brain == "local":
+                from eu5_local_brain import decide_local
+                dec = decide_local(ctx)
+                if dec.get("abstention") == "dialog":
+                    dialogs.check({**cached_ov, "dialog": ctx["dialog"], "pending_events": ctx["pending_events"]})
+            else:
+                from eu5_gemini_brain import decide_with_gemini
+                dec = decide_with_gemini(ctx, model=gemini_model, timeout=15.0)
+            directive = load_directive()
+            if directive.get("stop"):
+                raise ReactorHalt("DIRECTIVE_STOP")
+            if directive.get("pause"):
+                return [], ""
+            sync_native_directives(directive, state_flags)
             exec_acts: list[str] = []
             exec_acts.extend(apply_model_toggles(dec.get("toggles") or {}, state_flags))
             milestone = ""
             for a in dec.get("actions") or []:
+                if blocked_by_directive(a, directive):
+                    exec_acts.append(f"blocked_by_directive:{a.get('type')}")
+                    continue
                 res_lbl, ms = execute_brain_action(
                     a, cached_ov, year, tried_provs, built_roads, cb_targets, spy_count, state_flags,
                 )
@@ -979,6 +1307,8 @@ def run_reactor(
                     exec_acts.append(res_lbl)
                 if ms:
                     milestone = ms
+                if state_flags.get("formed_overview"):
+                    break  # Subsequent proposals were made for the old country.
             upd_sum = str(dec.get("updated_context_summary") or "").strip()
             if upd_sum:
                 mem["rolling_summary"] = upd_sum[:480]
@@ -997,27 +1327,105 @@ def run_reactor(
             })
             mem["history"] = hist[-6:]
             save_campaign_memory(my_tag, mem)
+            formed = state_flags.pop("formed_overview", None)
+            if formed:
+                new_tag = str(formed["tag"]).upper()
+                migrate_campaign_memory(my_tag, new_tag, str(formed.get("date") or date_lbl))
+                state_flags["last_active_tag"] = new_tag
+                cached_ov = formed
             print(
-                f"[DECISION | {dec['model']} | {dec['latency_ms']}ms | ${dec.get('cost', 0.0):.5f} | {trigger_event}] "
-                f"{dec['reasoning']} -> {exec_acts}",
+                f"[DECISION | {dec.get('model', brain_label)} | {dec.get('latency_ms', 0)}ms | ${dec.get('cost', 0.0):.5f} | {trigger_event}] "
+                f"{dec.get('reasoning', '')} -> {exec_acts}",
                 flush=True,
             )
             recent_actions.extend(exec_acts)
             return exec_acts, milestone
+        except ReactorHalt:
+            raise
         except Exception as e:
+            if brain == "local":
+                raise ReactorHalt(f"Local decision failed: {e}") from e
             print(f"[BRAIN ERROR] {trigger_event}: {e}", flush=True)
             return [], ""
 
+    paused_for_decision = False
+
+    def finish_decision() -> None:
+        if not paused_for_decision:
+            return
+        dialogs.check(cached_ov)
+        if pause_on_exit and wake_reason is not None:
+            return
+        result = submit_action("time", {"type": "control_time", "pause": False, "speed": 5},
+                               "Resume after local decision")
+        if result.get("status") != "executed_acked":
+            raise ReactorHalt("Could not resume after decision")
+
+    def save_checkpoint(name: str, reason: str, acts: list[str]) -> bool:
+        nonlocal last_err, last_checkpoint_save
+        result, delta = pause_and_save(name, reason, auto_resume=auto_resume)
+        filename = confirmed_snapshot(result)
+        if filename:
+            last_checkpoint_save = filename
+            acts.append(f"save:{filename}(+{delta}e)")
+            if delta <= 30:
+                last_err = error_log_lines()
+            print(f"[SAVE] {reason} -> {filename} (+{delta}e)", flush=True)
+        else:
+            acts.append(f"save_failed:{name}({result.get('status')})")
+            print(f"[SAVE FAILED] {reason} status={result.get('status')}", flush=True)
+        if dialogs:
+            refresh_overview_bundle()
+        if not paused_for_decision:
+            submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, f"Resume after {reason}")
+        return bool(filename)
+
+    def check_startup() -> None:
+        directive = load_directive()
+        if directive.get("stop") or directive.get("pause"):
+            raise ReactorHalt("Player interrupted startup")
+
     try:
+        # The DB cursor covers the gap before SSE subscription, and lets a dialog
+        # preempt speed changes even while other notifications remain queued.
+        dialogs = DialogCursor() if brain == "local" else None
         req = urllib.request.Request(BASE + "/api/v1/stream", headers={"Accept": "text/event-stream"})
-        with urllib.request.urlopen(req, timeout=heartbeat_sec + 5.0) as resp:
+        with urllib.request.urlopen(req, timeout=heartbeat_sec + 5.0) as resp, automation_policy(pause_on_exit, stopping):
+            check_startup()
+            setup = submit_action("script", {"type": "set_auto_event", "enabled": auto_resume}, "Configure automatic dialog handling")
+            if dialogs:
+                if setup.get("status") != "executed_acked":
+                    raise ReactorHalt("Cannot confirm automatic dialog handling is off")
+                # An already visible event may predate both subscriptions. EU5 can
+                # report is_showing_dialog=0 even for a blocking event window.
+                code, scan = api("POST", "/api/v1/dialog/rescan")
+                if code != 200 or scan.get("ok") is not True:
+                    raise ReactorHalt("Cannot rescan dialogs. Check the server and bridge versions.")
+                refresh_overview_bundle()
+                if is_game_over_overview(cached_ov):
+                    raise ReactorHalt("GAME_OVER")
+                (DATA_DIR / "pending_dialog.json").unlink(missing_ok=True)
+            check_startup()
+            sync_native_directives(load_directive(), state_flags)
+            for sys_name in (CORE_SYSTEMS if native_setup else ()):
+                check_startup()
+                submit_action("economy", {"type": "set_automated_system", "system": sys_name, "activate": True}, f"Enable core {sys_name}")
+                if dialogs:
+                    dialogs.check(cached_ov)
+            check_startup()
+            if dialogs:
+                refresh_overview_bundle()
+                if is_game_over_overview(cached_ov):
+                    raise ReactorHalt("GAME_OVER")
+            check_startup()
             with hb_lock:
                 hb_state["resp"] = resp
                 hb_state["last_evt_ts"] = time.monotonic()
-            submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Start Speed 5 pure-model daemon")
-            print(f"[REACTOR] SSE connected, Speed 5 running (pure_model=True, brain={brain_label}, heartbeat={heartbeat_sec:.0f}s)...", flush=True)
+            submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Start Speed 5 daemon")
+            threading.Thread(target=heartbeat_loop, name="eu5-heartbeat", daemon=True).start()
+            print(f"[REACTOR] SSE connected (brain={brain_label}, heartbeat={heartbeat_sec:.0f}s)...", flush=True)
 
-            while not hb_state["stop"]:
+            while not stopping.is_set():
                 with hb_lock:
                     stall = hb_state["stall_payload"]
                 if stall is not None:
@@ -1073,10 +1481,19 @@ def run_reactor(
                     hb_state["non_ingame_streak"] = 0
                     hb_state["in_cycle"] = True
 
+                paused_for_decision = False
+                event_logged = False
                 try:
                     ev_name = str(bus_ev.get("event") or "")
                     p = bus_ev.get("payload") or {}
                     date = str(p.get("date") or "")
+                    if ev_name and ev_name != "monthly_pulse":
+                        recent_events.append(compact_event(ev_name, p))
+                    if ev_name == "dialog_opened":
+                        if brain == "local":
+                            # The GUI event can arrive before IsShowingDialog changes.
+                            refresh_overview_bundle(opened=p)
+                        append_event_log(recent_events[-1])
                     year = int(p.get("year") or 0) if str(p.get("year") or "").isdigit() else 0
                     if year == 0:
                         m = re.search(r"(\d+)\s*年", date)
@@ -1104,6 +1521,35 @@ def run_reactor(
                         print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
                         break
 
+                    if directive.get("pause"):
+                        with hb_lock:
+                            was_paused = hb_state["paused_by_directive"]
+                            hb_state["paused_by_directive"] = True
+                        if not was_paused:
+                            submit_action("script", {"type": "set_auto_event", "enabled": False}, "Disable auto-resume during directive pause")
+                            submit_action("time", {"type": "control_time", "pause": True}, "Pause per directive")
+                            print(f"[DIRECTIVE] Paused at {date}", flush=True)
+                        if mode == "watch":
+                            wake_reason = "DIRECTIVE_PAUSE"
+                            wake_payload = {"date": date}
+                            break
+                        continue
+                    # Querying several views at speed 5 can advance beyond the next
+                    # pulse. Keep the overview, strategic view and action on one date.
+                    next_month = monthly_count + 1
+                    scheduled = next_month == 1 or (brain_every_months > 0 and next_month % brain_every_months == 0)
+                    final_month = mode == "watch" and 0 < max_months <= next_month
+                    if dialogs and (ev_name in DECISION_EVENTS or (
+                            ev_name == "monthly_pulse" and (scheduled or final_month))):
+                        result = submit_action("time", {"type": "control_time", "pause": True},
+                                               "Pause for local decision")
+                        confirmed = (result.get("ack_payload") or {}).get("is_paused")
+                        if result.get("status") != "executed_acked" or str(confirmed).lower() not in ("1", "true"):
+                            raise ReactorHalt("Could not pause for decision")
+                        paused_for_decision = True
+                        dialogs.check(cached_ov)
+                    sync_native_directives(directive, state_flags)
+                    original_directive = dict(directive)
                     dirty = False
                     if directive.get("custom_actions"):
                         for ca in directive["custom_actions"]:
@@ -1119,63 +1565,26 @@ def run_reactor(
                         prefix = f"eu5_{tag_s}_"
                         if not save_now.startswith(prefix):
                             save_now = f"{prefix}{save_now}"
-                        sres, s_err = pause_and_save(save_now, f"Directive save {save_now}")
-                        acts.append(f"save:{save_now}(+{s_err}e)")
-                        if s_err <= 30:
-                            last_err = error_log_lines()
-                        submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Resume after directive save")
-                        directive["save_now"] = ""
-                        dirty = True
+                        if save_checkpoint(save_now, f"Directive save {save_now}", acts):
+                            directive["save_now"] = ""
+                            dirty = True
 
-                    if dirty:
+                    if dirty and load_directive() == original_directive:
                         save_directive(directive)
 
-                    if directive.get("pause"):
-                        with hb_lock:
-                            was_paused = hb_state["paused_by_directive"]
-                            hb_state["paused_by_directive"] = True
-                        if not was_paused:
-                            submit_action("script", {"type": "set_auto_event", "enabled": False}, "Disable auto-resume during directive pause")
-                        submit_action("time", {"type": "control_time", "pause": True}, "Pause per directive")
-                        print(f"[DIRECTIVE] Paused at {date}", flush=True)
-                        if mode == "watch":
-                            wake_reason = "DIRECTIVE_PAUSE"
-                            wake_payload = {"date": date}
-                            break
-                        continue
-                    with hb_lock:
-                        was_paused = hb_state["paused_by_directive"]
-                        hb_state["paused_by_directive"] = False
-                    if was_paused:
-                        submit_action("script", {"type": "set_auto_event", "enabled": True}, "Re-enable auto-resume")
-
-                    # All engine events route directly to Gemini Decision 2 (>= 50% rule)
-                    if ev_name in (
-                        "war_declared",
-                        "civil_war_start",
-                        "civil_war_won",
-                        "ruler_death",
-                        "location_owner_changed",
-                        "charter_finished",
-                        "parliament_started",
-                        "parliament_passed",
-                    ):
-                        if ev_name != "parliament_passed":
-                            b_acts, milestone = consult_brain(ev_name, directive, year)
-                            acts.extend(b_acts)
-                            if milestone:
-                                _, s_err = pause_and_save(milestone, f"Milestone {milestone}")
-                                if s_err <= 30:
-                                    last_err = error_log_lines()
-                                last_checkpoint_save = f"{milestone}.eu5"
-                                acts.append(f"save:{milestone}(+{s_err}e)")
-                                print(f"[MILESTONE] {milestone} saved (+{s_err}e)!", flush=True)
-                                submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Resume Speed 5 after milestone")
+                    if ev_name in DECISION_EVENTS:
+                        b_acts, milestone = consult_brain(ev_name, directive, year)
+                        acts.extend(b_acts)
+                        if milestone:
+                            save_checkpoint(milestone, f"Milestone {milestone}", acts)
                         print(f"[EVT | {ev_name} | {date}] err={err_now}(+{err_delta}) acts={acts}", flush=True)
                         append_event_log({"event": ev_name, "date": date, "payload": p, "acts": acts, "err_delta": err_delta})
-                        if mode == "watch" and ev_name in ("war_declared", "civil_war_start", "civil_war_won", "ruler_death", "location_owner_changed", "charter_finished"):
+                        event_logged = True
+                        if mode == "watch" and ev_name not in ("parliament_started", "parliament_passed"):
                             wake_reason = ev_name.upper()
                             wake_payload = {"date": date, "payload": p, "acts": acts}
+                        finish_decision()
+                        if wake_reason is not None:
                             break
                         continue
 
@@ -1225,31 +1634,18 @@ def run_reactor(
                             break
 
                         # Pure model strategic decision on cycle 1 and every brain_every_months
-                        if monthly_count == 1 or (brain_every_months > 0 and monthly_count % brain_every_months == 0):
+                        if scheduled:
                             b_acts, milestone = consult_brain(f"periodic_{monthly_count}m", directive, year)
                             acts.extend(b_acts)
                             if milestone:
-                                _, s_err = pause_and_save(milestone, f"Milestone {milestone}")
-                                if s_err <= 30:
-                                    last_err = error_log_lines()
-                                last_checkpoint_save = f"{milestone}.eu5"
-                                acts.append(f"save:{milestone}(+{s_err}e)")
-                                print(f"[MILESTONE] {milestone} saved (+{s_err}e)!", flush=True)
-                                submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Resume Speed 5 after milestone")
+                                save_checkpoint(milestone, f"Milestone {milestone}", acts)
 
                         # Clean pause-around periodic checkpoint save
                         if save_every > 0 and year > 0 and year >= last_save_year + save_every:
                             tag_s = str(cached_ov.get("tag") or p.get("tag") or "eu5").lower()
                             snap_name = f"eu5_{tag_s}_cp_{year}"
-                            sres, s_err = pause_and_save(snap_name, f"Checkpoint {year}")
-                            if sres.get("status") == "executed_acked":
+                            if save_checkpoint(snap_name, f"Checkpoint {year}", acts):
                                 last_save_year = year
-                                last_checkpoint_save = f"{snap_name}.eu5"
-                                acts.append(f"save:{snap_name}(+{s_err}e)")
-                                if s_err <= 30:
-                                    last_err = error_log_lines()
-                            if wake_reason is None:
-                                submit_action("time", {"type": "control_time", "pause": False, "speed": 5}, "Resume Speed 5 after checkpoint")
 
                         # Exact 10-year decade progress report
                         cur_decade = (year // 10) * 10 if year > 0 else 0
@@ -1297,60 +1693,81 @@ def run_reactor(
                             }
                         )
 
-                        if wake_reason is None and mode == "watch" and max_months > 0 and monthly_count >= max_months:
+                        event_logged = True
+                        if wake_reason is None and final_month:
                             wake_reason = "MAX_MONTHS_REACHED"
                             wake_payload = {"date": date, "months": monthly_count, "stab": stab, "gold": gold, "inc": inc, "levy": levy}
 
+                        finish_decision()
                         if wake_reason is not None:
                             print(f"[WAKE] {json.dumps({'reason': wake_reason, **wake_payload}, ensure_ascii=False)}", flush=True)
                             break
+                except ReactorHalt as exc:
+                    if not event_logged and (ev_name == "monthly_pulse" or ev_name in DECISION_EVENTS):
+                        append_event_log({**compact_event(ev_name, p), "interrupted": str(exc)})
+                    raise
                 finally:
                     with hb_lock:
                         hb_state["in_cycle"] = False
                         hb_state["last_evt_ts"] = time.monotonic()
 
+            if wake_payload.get("safety_stop") or wake_reason in ("DIRECTIVE_STOP", "GAME_OVER", "ERROR_SPIKE", "PENDING_DIALOG"):
+                raise ReactorHalt(wake_reason)
+            if wake_reason == "HEARTBEAT_STALL" and wake_payload.get("phase") == "in_game":
+                raise ReactorHalt(wake_reason)
         return 0
+    except ReactorHalt as exc:
+        wake_reason = wake_reason or str(exc)
+        print(f"[REACTOR HALTED] {exc}", flush=True)
+        return EXIT_HALTED
     finally:
-        with hb_lock:
-            hb_state["stop"] = True
-        if pause_on_exit:
-            submit_action("time", {"type": "control_time", "pause": True}, "Pause on reactor exit")
-        api("PUT", "/api/v1/policy", orig_pol)
+        stopping.set()
         print(
             f"[REACTOR EXIT] reason={wake_reason} months={monthly_count} elapsed={time.time()-t_start:.1f}s "
-            f"err={error_log_lines()} dbg={debug_log_bytes()}B policy_restored={orig_pol['level']}",
+            f"err={error_log_lines()} dbg={debug_log_bytes()}B",
             flush=True,
         )
 
 
-def main() -> None:
+def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["watch", "daemon"], default="daemon")
     ap.add_argument("--max-months", type=int, default=0)
     ap.add_argument("--save-every", type=int, default=10)
     ap.add_argument("--max-err-delta", type=int, default=60)
     ap.add_argument("--heartbeat-sec", type=float, default=20.0)
-    ap.add_argument("--use-gemini", action="store_true", default=True)
-    ap.add_argument("--no-gemini", action="store_true")
-    ap.add_argument("--gemini-model", default=GEMINI_DEFAULT_MODEL)
+    add_brain_options(ap)
     ap.add_argument("--brain-every-months", type=int, default=6)
+    ap.add_argument("--no-native-setup", action="store_true",
+                    help="Skip enabling core game automation on startup. Directives and decisions still apply.")
     ap.add_argument("--no-pause-on-exit", action="store_true")
     args = ap.parse_args()
-    use_gem = args.use_gemini and (not args.no_gemini)
-    raise SystemExit(
-        run_reactor(
+    if os.environ.get("EU5_MANAGED_REACTOR") == "1":
+        def watch_parent() -> None:
+            try:
+                os.read(sys.stdin.fileno(), 1)
+            finally:
+                PARENT_STOPPED.set()
+
+        threading.Thread(target=watch_parent, name="eu5-parent", daemon=True).start()
+    try:
+        return run_reactor(
             args.mode,
             args.max_months,
             args.save_every,
             args.max_err_delta,
             not args.no_pause_on_exit,
             args.heartbeat_sec,
-            use_gem,
+            args.brain,
             args.gemini_model,
             args.brain_every_months,
+            native_setup=not args.no_native_setup,
         )
-    )
+    except ReactorHalt as exc:
+        print(f"[REACTOR HALTED] {exc}", flush=True)
+        return EXIT_HALTED
 
 
 if __name__ == "__main__":
-    main()
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    raise SystemExit(main())

@@ -295,9 +295,19 @@ fn find_mod_template() -> anyhow::Result<PathBuf> {
     anyhow::bail!("Could not locate mod/eu5-bridge-mod template directory")
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
-    for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
+const EVENT_HOOK_PATH: &str = "in_game/common/on_action/eu5_api_on_actions.txt";
+const EVENT_HOOKS: &[u8] = include_bytes!("../../../mod_templates/eu5_api_on_actions.txt");
+const LEGACY_HOOKS: &str = include_str!("legacy/eu5_api_on_actions_v5_2.txt");
+
+fn install_mod_files(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    for entry in WalkDir::new(src) {
+        let entry = entry?;
         let rel = entry.path().strip_prefix(src)?;
+        // The legacy mod template only contains comments here. Never copy it
+        // over a working event stream or a user's custom on_action script.
+        if rel == Path::new(EVENT_HOOK_PATH) {
+            continue;
+        }
         let target = dst.join(rel);
         if entry.file_type().is_dir() {
             fs::create_dir_all(&target)?;
@@ -307,6 +317,21 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
             }
             fs::copy(entry.path(), &target)?;
         }
+    }
+    let hooks = dst.join(EVENT_HOOK_PATH);
+    let existing = match fs::read_to_string(&hooks) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let placeholder = existing.trim_start_matches('\u{FEFF}').lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with('#')
+    });
+    // Compare the complete shipped v5.2 script, allowing LF/CRLF differences.
+    if placeholder || existing.lines().eq(LEGACY_HOOKS.lines()) {
+        fs::create_dir_all(hooks.parent().unwrap())?;
+        fs::write(hooks, EVENT_HOOKS)?;
     }
     Ok(())
 }
@@ -344,9 +369,10 @@ fn inject_line_after(vanilla: &str, marker: &str, anchor: &str, snippet: &str) -
     let Some(idx) = vanilla.find(anchor) else {
         anyhow::bail!("Could not locate anchor `{anchor}`");
     };
-    let line_end = vanilla[idx..]
+    let anchor_end = idx + anchor.len();
+    let line_end = vanilla[anchor_end..]
         .find('\n')
-        .map(|off| idx + off + 1)
+        .map(|off| anchor_end + off + 1)
         .unwrap_or(vanilla.len());
     let mut out = String::with_capacity(vanilla.len() + snippet.len() + 4);
     out.push_str(&vanilla[..line_end]);
@@ -355,44 +381,140 @@ fn inject_line_after(vanilla: &str, marker: &str, anchor: &str, snippet: &str) -
     Ok(out)
 }
 
+// The option rows are built after the window. Capture their visible text in a
+// window-specific buffer, then report once on the next animation tick.
+const OPTION_BUFFER: &str = "Concatenate('eu5_api_options_', EventWindow.GetEventKey)";
+const EVENT_SCOPE: &str = "GuiScope.SetRoot(GetPlayer.MakeScope).AddScope('eu5_evt_key', MakeScopeFlag(EventWindow.GetEventKey))";
+
+fn option_observer(template: &str) -> String {
+    // EventOption exposes KeyEndWith, but has no method returning its full key.
+    let key = eu5_state::watcher::DIALOG_CHOICE_KEYS
+        .iter()
+        .rev()
+        .fold("'unknown'".to_string(), |rest, k| {
+            format!("Select_CString(EventOption.KeyEndWith('.{k}'), '{k}', {rest})")
+        });
+    format!(
+        r#"		widget = {{
+			name = "eu5_api_capture_{template}"
+			size = {{ 0 0 }}
+			alwaystransparent = yes
+			state = {{
+				name = eu5_api_option_ready
+				trigger_when = "[ShouldShowMessages]"
+				duration = 0
+				on_start = "[GetVariableSystem.Set({OPTION_BUFFER}, Concatenate(GetVariableSystem.Get({OPTION_BUFFER}), Concatenate('@@EU5_CHOICE:', Concatenate({key}, Concatenate('|', EventOption.GetText)))))]"
+			}}
+		}}
+"#
+    )
+}
+
+// Give reporting its own zero-size widget so its state cannot replace
+// vanilla animations or be gated by the optional auto-selection state.
+fn dialog_observer(widget: &str, window: &str) -> String {
+    if matches!(window, "message" | "battle") {
+        return format!(
+            r#"	widget = {{
+		name = "eu5_api_dialog_{widget}"
+		size = {{ 0 0 }}
+		alwaystransparent = yes
+		state = {{
+			name = _show
+			trigger_on_create = yes
+			duration = 0
+			on_start = "[GetVariableSystem.Set('eu5_api_popup_title', MessagePopup.GetTitle)]"
+			on_start = "[GetScriptedGui('eu5_api_log_dialog_{window}').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+		}}
+	}}
+"#
+        );
+    }
+    // Scripted GUIs may run after several windows have queued their logs.
+    // Pass the event key by value and copy its text before clearing the grid.
+    let (prepare, title, clear) = if matches!(window, "standard" | "expedition") {
+        (
+            format!("\n\t\t\ton_start = \"[GetVariableSystem.Set({OPTION_BUFFER}, EventWindow.GetTitle)]\""),
+            format!("GetVariableSystem.Get({OPTION_BUFFER})"),
+            format!("\n\t\t\ton_finish = \"[GetVariableSystem.Clear({OPTION_BUFFER})]\""),
+        )
+    } else {
+        // Age and omen have fixed choices. Wait for their visible event context.
+        (String::new(), "EventWindow.GetTitle".to_owned(), String::new())
+    };
+    format!(
+        r#"	widget = {{
+		name = "eu5_api_dialog_{widget}"
+		size = {{ 0 0 }}
+		alwaystransparent = yes
+		state = {{
+			name = eu5_api_show_event
+			trigger_when = "[ShouldShowMessages]"
+			duration = 0.2{prepare}
+			on_finish = "[GetVariableSystem.Set(Concatenate('eu5_api_popup_title_{window}_', EventWindow.GetEventKey), {title})]"
+			on_finish = "[GetScriptedGui('eu5_api_log_dialog_{window}').Execute({EVENT_SCOPE}.End)]"{clear}
+		}}
+	}}
+"#
+    )
+}
+
 fn inject_auto_event_state(vanilla: &str) -> anyhow::Result<String> {
     let mut out = vanilla.to_string();
-    let snippet = |suffix: &str| {
+    let snippet = |suffix: &str, window: &str| {
+        // Let the observer collect the option grid before closing the event.
+        // Capture this particular window at dispatch, not the last popup in the UI.
         format!(
             "\teu5_api_event_cmd = {{}}\n\
 \tstate = {{\n\
 \t\tname = eu5_api_auto_select_event_{suffix}\n\
-\t\ttrigger_when = \"[GetGlobalVariable('eu5_api_auto_event').IsSet]\"\n\
-\t\tduration = 0.25\n\
-\t\ton_start = \"[GetScriptedGui('eu5_api_log_auto_event').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]\"\n\
+\t\ttrigger_when = \"[And(ShouldShowMessages, GetGlobalVariable('eu5_api_auto_event').IsSet)]\"\n\
+\t\tduration = 0.5\n\
+\t\ton_finish = \"[GetVariableSystem.Set(Concatenate('eu5_api_auto_title_', EventWindow.GetEventKey), EventWindow.GetTitle)]\"\n\
+\t\ton_finish = \"[GetScriptedGui('eu5_api_log_auto_event').Execute({EVENT_SCOPE}.AddScope('eu5_evt_window', MakeScopeFlag('{window}')).End)]\"\n\
 \t\ton_finish = \"[EventWindow.SelectDefaultOption]\"\n\
 \t}}\n"
         )
     };
     let targets = [
-        ("eu5_api_auto_select_event_std", "name = \"event_window\"", "std"),
-        ("eu5_api_auto_select_event_exp", "name = \"expeditions_event_window\"", "exp"),
-        ("eu5_api_auto_select_event_age", "type AgeEventWindow = window {", "age"),
-        ("eu5_api_auto_select_event_omen", "type OmensEventWindow = window {", "omen"),
+        ("name = \"event_window\"", "std", "standard"),
+        ("name = \"expeditions_event_window\"", "exp", "expedition"),
+        ("type AgeEventWindow = window {", "age", "age"),
+        ("type OmensEventWindow = window {", "omen", "omen"),
     ];
     let mut matched = false;
-    for (marker, anchor, suffix) in targets {
+    for (anchor, suffix, window) in targets {
         if out.contains(anchor) {
             matched = true;
-            out = inject_line_after(&out, marker, anchor, &snippet(suffix))?;
+            let marker = format!("eu5_api_auto_select_event_{suffix}");
+            out = inject_line_after(&out, &marker, anchor, &snippet(suffix, window))?;
+            let marker = format!("eu5_api_dialog_{window}");
+            out = inject_line_after(&out, &marker, anchor, &dialog_observer(window, window))?;
         }
     }
     if !matched {
         anyhow::bail!("Could not locate any event window anchor in eventwindow.gui");
     }
+    for template in ["event_option_entry", "expedition_event_option_entry"] {
+        let marker = format!("eu5_api_capture_{template}");
+        if out.contains(&marker) {
+            continue;
+        }
+        let normalized = out.replace("\r\n", "\n");
+        let anchor = format!("template {template} {{\n\tcontainer = {{");
+        if normalized.contains(&anchor) {
+            out = inject_line_after(&normalized, &marker, &anchor, &option_observer(template))?;
+        }
+    }
     Ok(out)
 }
 
 fn inject_auto_message_state(vanilla: &str) -> anyhow::Result<String> {
-    inject_line_after(
+    let anchor = "name = \"basic_message_template\"";
+    let mut out = inject_line_after(
         vanilla,
         "eu5_api_auto_accept_msg",
-        "name = \"basic_message_template\"",
+        anchor,
         "\teu5_api_msg_cmd = {}\n\
 \tstate = {\n\
 \t\tname = eu5_api_auto_accept_msg\n\
@@ -400,7 +522,18 @@ fn inject_auto_message_state(vanilla: &str) -> anyhow::Result<String> {
 \t\tduration = 0.2\n\
 \t\ton_finish = \"[MessagePopup.OnAccept]\"\n\
 \t}\n",
-    )
+    )?;
+    let observer = dialog_observer("message", "message");
+    out = inject_line_after(&out, "eu5_api_dialog_message", anchor, &observer)?;
+    // This popup is a standalone window in EU5 1.4.10. It does not inherit
+    // message_template. Add only the observer and an idle manual command slot.
+    let expedition = "name = \"expedition_message_popup\"";
+    if out.contains(expedition) {
+        let observer = dialog_observer("expedition_message", "message");
+        let extra = format!("{observer}\teu5_api_msg_cmd = {{}}\n");
+        out = inject_line_after(&out, "eu5_api_dialog_expedition_message", expedition, &extra)?;
+    }
+    Ok(out)
 }
 
 fn register_mod_in_playsets(playsets_path: &Path, mod_dir: &Path) -> anyhow::Result<()> {
@@ -460,7 +593,7 @@ fn run_mod_install(cfg: &AppConfig, template_dir: &Path) -> anyhow::Result<Strin
     let Some(idir) = cfg.resolved_install_dir() else {
         anyhow::bail!("Could not resolve EU5 install_dir");
     };
-    copy_dir_recursive(template_dir, &dest)?;
+    install_mod_files(template_dir, &dest)?;
 
     // Patch-exact single-line injection into vanilla ingame_topbar.gui
     let vanilla_topbar = idir
@@ -655,6 +788,18 @@ mod tests {
             "widget = {\n\tname = \"ingame_topbar\"\n\t# existing\n}\n",
         )
         .unwrap();
+        fs::write(topbar_dir.join("eventwindow.gui"), concat!(
+            "window = {\n\tname = \"event_window\"\n}\n",
+            "window = {\n\tname = \"expeditions_event_window\"\n}\n",
+            "type AgeEventWindow = window {\n}\n",
+            "type OmensEventWindow = window {\n}\n",
+            "template event_option_entry {\r\n\tcontainer = {\r\n\t}\r\n}\r\n",
+            "template expedition_event_option_entry {\n\tcontainer = {\n\t}\n}\n",
+        )).unwrap();
+        fs::write(topbar_dir.join("messages.gui"), concat!(
+            "template message_template {\n\tname = \"basic_message_template\"\n}\n",
+            "window = {\n\tname = \"expedition_message_popup\"\n}\n",
+        )).unwrap();
 
         let original_playsets = serde_json::json!({
             "playsets": [
@@ -699,6 +844,113 @@ mod tests {
         run_mod_install(&cfg, &template_dir).unwrap();
         assert!(bridge_status(Some(&fake_user), Some(&mod_dest)).mod_installed);
         assert!(mod_dest.join(".metadata").join("metadata.json").exists());
+        let hooks = mod_dest.join(EVENT_HOOK_PATH);
+        assert_eq!(fs::read(&hooks).unwrap(), EVENT_HOOKS);
+        assert!(EVENT_HOOKS.starts_with(b"\xef\xbb\xbf"));
+        assert!(fs::read_to_string(&hooks).unwrap().contains("monthly_country_pulse"));
+        let installed_gui = mod_dest.join("in_game/gui");
+        let events = fs::read_to_string(installed_gui.join("eventwindow.gui")).unwrap();
+        let messages = fs::read_to_string(installed_gui.join("messages.gui")).unwrap();
+        let battle = fs::read_to_string(installed_gui.join("battle_result.gui")).unwrap();
+        let scripts = fs::read_to_string(
+            mod_dest.join("in_game/common/scripted_guis/eu5_api_sgui.txt"),
+        ).unwrap();
+        assert_eq!(inject_auto_event_state(&events).unwrap(), events);
+        assert_eq!(events.matches("eu5_api_log_auto_event').Execute").count(), 4);
+        let auto_gate = "trigger_when = \"[And(ShouldShowMessages, GetGlobalVariable('eu5_api_auto_event').IsSet)]\"\n\t\tduration = 0.5\n";
+        assert_eq!(events.matches(auto_gate).count(), 4);
+        assert!(!events.contains("'eu5_api_popup_title'"));
+        assert!(!events.contains("'eu5_api_event_key'"));
+        for window in ["standard", "expedition", "age", "omen"] {
+            let expected = format!(
+                "GetVariableSystem.Set(Concatenate('eu5_api_auto_title_', EventWindow.GetEventKey), EventWindow.GetTitle)]\"\n\
+\t\ton_finish = \"[GetScriptedGui('eu5_api_log_auto_event').Execute({EVENT_SCOPE}.AddScope('eu5_evt_window', MakeScopeFlag('{window}')).End)]\"\n\
+\t\ton_finish = \"[EventWindow.SelectDefaultOption]"
+            );
+            assert_eq!(events.matches(&expected).count(), 1);
+        }
+        let dispatch = scripts.split_once("eu5_api_log_auto_event = {").unwrap().1.split_once("\n}").unwrap().0;
+        assert!(dispatch.contains("saved_scopes = { eu5_evt_key eu5_evt_window }"));
+        assert!(dispatch.contains("@@EU5_TITLE:[GetVariableSystem.Get(Concatenate('eu5_api_auto_title_', SCOPE.GetFlagName('eu5_evt_key')))]"));
+        assert!(dispatch.contains("SCOPE.GetFlagName('eu5_evt_window')"));
+        assert_eq!(events.matches("@@EU5_CHOICE:").count(), 2);
+        for template in ["event_option_entry", "expedition_event_option_entry"] {
+            let expected = format!("template {template} {{\n\tcontainer = {{\n{}", option_observer(template));
+            assert!(events.contains(&expected), "Option grid items must have exactly one child");
+        }
+        for key in eu5_state::watcher::DIALOG_CHOICE_KEYS {
+            let probe = format!("EventOption.KeyEndWith('.{key}')");
+            assert_eq!(events.matches(&probe).count(), 2);
+        }
+        assert_eq!(inject_auto_message_state(&messages).unwrap(), messages);
+        assert_eq!(messages.matches("eu5_api_msg_cmd = {}").count(), 2);
+        assert_eq!(messages.matches("MessagePopup.OnAccept").count(), 1);
+        for (window, gui, target, options) in [
+            ("standard", &events, "event", "default"),
+            ("expedition", &events, "event", "default"),
+            ("age", &events, "event", "default,adm,dip,mil"),
+            ("omen", &events, "event", "default"),
+            ("message", &messages, "message", "accept"),
+            ("battle", &battle, "message", "accept"),
+        ] {
+            let observer = dialog_observer(window, window);
+            assert_eq!(gui.replace("\r\n", "\n").matches(&observer).count(), 1);
+            assert!(!observer.contains("auto_event"));
+            assert!(!observer.contains("SelectDefaultOption"));
+            assert!(!observer.contains("OnAccept"));
+            let notify = observer.find(&format!("GetScriptedGui('eu5_api_log_dialog_{window}')")).unwrap();
+            let title_slot = if target == "event" {
+                format!("eu5_api_popup_title_{window}")
+            } else {
+                "eu5_api_popup_title".to_owned()
+            };
+            if target == "event" {
+                assert!(observer.contains("trigger_when = \"[ShouldShowMessages]\"\n\t\t\tduration = 0.2\n"));
+                assert!(!observer.contains("trigger_on_create"));
+                let source = if matches!(window, "standard" | "expedition") {
+                    let prepare = format!("on_start = \"[GetVariableSystem.Set({OPTION_BUFFER}, EventWindow.GetTitle)");
+                    let clear = format!("on_finish = \"[GetVariableSystem.Clear({OPTION_BUFFER})");
+                    assert!(observer.find(&prepare).unwrap() < notify);
+                    assert!(observer.find(&clear).unwrap() > notify);
+                    format!("GetVariableSystem.Get({OPTION_BUFFER})")
+                } else {
+                    assert!(!observer.contains(OPTION_BUFFER));
+                    "EventWindow.GetTitle".to_owned()
+                };
+                let set_title = format!("on_finish = \"[GetVariableSystem.Set(Concatenate('{title_slot}_', EventWindow.GetEventKey), {source})");
+                assert!(observer.find(&set_title).unwrap() < notify);
+                assert!(observer[notify..].contains(&format!(".Execute({EVENT_SCOPE}.End)")));
+                assert!(observer.contains("on_finish = \"[GetScriptedGui("));
+            } else {
+                let set_title = "on_start = \"[GetVariableSystem.Set('eu5_api_popup_title', MessagePopup.GetTitle)";
+                assert!(observer.find(set_title).unwrap() < notify);
+                assert!(!observer.contains("eu5_api_event_key"));
+            }
+            let key = format!("eu5_api_log_dialog_{window} = {{");
+            let body = scripts.split_once(&key).unwrap().1.split_once("\n}").unwrap().0;
+            assert!(!body.contains("global_variable"));
+            let text = body.split_once("@@EU5API_EVT:").unwrap().1.split_once("\" }").unwrap().0;
+            let text = text.replace("\\\"", "\"").replace("[GetCurrentYear]", "1400");
+            let (json, title) = text.split_once("@@EU5_TITLE:").unwrap();
+            let payload: serde_json::Value = serde_json::from_str(json).unwrap();
+            if target == "event" {
+                assert!(body.contains("saved_scopes = { eu5_evt_key }"));
+                assert_eq!(payload["event_key"], "[SCOPE.GetFlagName('eu5_evt_key')]");
+                assert_eq!(title, format!("[GetVariableSystem.Get(Concatenate('{title_slot}_', SCOPE.GetFlagName('eu5_evt_key')))]"));
+            } else {
+                assert_eq!(title, format!("[GetVariableSystem.Get('{title_slot}')]"));
+                assert!(payload.get("event_key").is_none());
+            }
+            assert_eq!(payload["event"], "dialog_opened");
+            assert_eq!(payload["window"], window);
+            assert_eq!(payload["target"], target);
+            assert_eq!(payload["options"], options);
+            assert_eq!(payload["date"], "[GetDateString]");
+            for option in options.split(',') {
+                assert!(http::dialog_command(target, option).is_ok());
+            }
+        }
+        assert!(messages.contains(&dialog_observer("expedition_message", "message")));
         let patched_tb = fs::read_to_string(mod_dest.join("in_game").join("gui").join("ingame_topbar.gui")).unwrap();
         assert_eq!(patched_tb.matches("eu5_api_dispatch_slot = {}").count(), 1);
         assert!(fake_user.join("run").join("eu5_api_boot.txt").exists());
@@ -716,7 +968,16 @@ mod tests {
 
         // 2. Idempotent reinstall preserves existing poll file, backup, and single entries
         fs::write(fake_user.join("run").join("eu5_api_poll.txt"), b"\xef\xbb\xbf# custom marker\n").unwrap();
+        fs::write(&hooks, b"\xef\xbb\xbf# legacy placeholder\n").unwrap();
         run_mod_install(&cfg, &template_dir).unwrap();
+        assert_eq!(fs::read(&hooks).unwrap(), EVENT_HOOKS);
+        fs::write(&hooks, LEGACY_HOOKS.lines().collect::<Vec<_>>().join("\r\n")).unwrap();
+        run_mod_install(&cfg, &template_dir).unwrap();
+        assert_eq!(fs::read(&hooks).unwrap(), EVENT_HOOKS);
+        let custom = [EVENT_HOOKS, b"\n# local customization\n"].concat();
+        fs::write(&hooks, &custom).unwrap();
+        run_mod_install(&cfg, &template_dir).unwrap();
+        assert_eq!(fs::read(&hooks).unwrap(), custom);
         let patched_tb2 = fs::read_to_string(mod_dest.join("in_game").join("gui").join("ingame_topbar.gui")).unwrap();
         assert_eq!(patched_tb2.matches("eu5_api_dispatch_slot").count(), 1);
         let ps_after2: serde_json::Value = serde_json::from_str(&fs::read_to_string(&playsets_path).unwrap()).unwrap();

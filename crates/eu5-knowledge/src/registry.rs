@@ -539,15 +539,35 @@ fn collect_common_files(
 }
 
 fn read_playset_enabled(user_data_dir: &Path) -> (Vec<String>, Vec<String>) {
+    let Ok(raw) = fs::read_to_string(user_data_dir.join("playsets.json")) else {
+        return Default::default();
+    };
+    let Ok(json) = serde_json::from_str::<JsonValue>(raw.trim_start_matches('\u{feff}')) else {
+        return Default::default();
+    };
+    active_playset_enabled(&json)
+}
+
+fn enabled_mod_id(entry: &JsonValue) -> Option<&str> {
+    if entry.get("isEnabled").and_then(JsonValue::as_bool) == Some(false) {
+        return None;
+    }
+    if let Some(id) = entry.as_str().or_else(|| entry.get("id")?.as_str()) {
+        if !id.trim().is_empty() {
+            return Some(id.trim());
+        }
+    }
+    // EU5 can persist a local mod as only a path with a trailing slash.
+    ["path", "dir"].into_iter().find_map(|key| {
+        let path = entry.get(key)?.as_str()?.trim().trim_end_matches(['/', '\\']);
+        let name = path.rsplit(['/', '\\']).next()?;
+        (!matches!(name, "" | "." | "..")).then_some(name)
+    })
+}
+
+fn active_playset_enabled(json: &JsonValue) -> (Vec<String>, Vec<String>) {
     let mut dlcs = Vec::new();
     let mut mods = Vec::new();
-    let p = user_data_dir.join("playsets.json");
-    let Ok(raw) = fs::read_to_string(p) else {
-        return (dlcs, mods);
-    };
-    let Ok(json) = serde_json::from_str::<JsonValue>(&raw) else {
-        return (dlcs, mods);
-    };
     let Some(playsets) = json.get("playsets").and_then(|v| v.as_array()) else {
         return (dlcs, mods);
     };
@@ -567,13 +587,7 @@ fn read_playset_enabled(user_data_dir: &Path) -> (Vec<String>, Vec<String>) {
         }
     }
     if let Some(arr) = active.get("orderedListMods").and_then(|v| v.as_array()) {
-        for m in arr {
-            if let Some(id) = m.as_str() {
-                mods.push(id.to_string());
-            } else if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
-                mods.push(id.to_string());
-            }
-        }
+        mods.extend(arr.iter().filter_map(enabled_mod_id).map(str::to_owned));
     }
     (dlcs, mods)
 }
@@ -626,6 +640,28 @@ fn detect_game_version(user_data_dir: Option<&Path>, game_dir: &Path) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_playset_reads_local_mod_paths_and_skips_disabled_mods() {
+        let json = serde_json::json!({"playsets": [
+            {"isActive": false, "orderedListMods": ["inactive"]},
+            {"isActive": true,
+             "DLC": [{"isEnabled": true, "paradoxAppId": "dlc1"}],
+             "orderedListMods": [
+                {"path": "C:/mods/eu5-bridge-mod/", "isEnabled": true},
+                {"dir": "D:\\mods\\extra\\"},
+                {"id": "explicit", "path": "/mods/other"},
+                {"id": "", "path": "", "dir": "/mods/fallback"},
+                "legacy",
+                {"id": "disabled", "isEnabled": false},
+                {"path": "/mods/disabled/", "isEnabled": false},
+                {"path": "/"}, {}, null
+             ]}
+        ]});
+        let (dlcs, mods) = active_playset_enabled(&json);
+        assert_eq!(dlcs, ["dlc1"]);
+        assert_eq!(mods, ["eu5-bridge-mod", "extra", "explicit", "fallback", "legacy"]);
+    }
 
     #[test]
     fn registry_search_defines_and_resolve() {

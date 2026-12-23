@@ -79,10 +79,29 @@ eu5_api_ack_view = {
 	}
 }
 
-eu5_api_ack_save = {
+# Old bridge snapshots serialized the pending save command. Discard it
+# before the first poll without reporting an ACK for a new request.
+eu5_api_reset_stale_save = {
+	scope = country
+	effect = {
+		if = {
+			limit = { has_global_variable = eu5_api_want_save }
+			remove_global_variable = eu5_api_want_save
+			remove_global_variable = eu5_api_req_id
+		}
+	}
+}
+
+eu5_api_begin_save = {
 	scope = country
 	effect = {
 		remove_global_variable = eu5_api_want_save
+	}
+}
+
+eu5_api_ack_save = {
+	scope = country
+	effect = {
 		test_log = { name = eu5_api text = "@@EU5API_ACK:{\"req_id\":\"seq_[FixedPointToInt(GetGlobalVariable('eu5_api_req_id').GetValue)]\",\"ok\":true,\"kind\":\"save_snapshot\",\"slot\":\"eu5_api_snapshot\"}" }
 		remove_global_variable = eu5_api_req_id
 	}
@@ -117,7 +136,56 @@ eu5_api_ack_run_months = {
 
 eu5_api_log_auto_event = {
 	scope = country
+	saved_scopes = { eu5_evt_key eu5_evt_window }
 	effect = {
-		test_log = { name = eu5_api text = "@@EU5API_EVT:{\"event\":\"auto_event_selected\",\"date\":\"[GetDateString]\"}" }
+		test_log = { name = eu5_api text = "@@EU5API_EVT:{\"event\":\"auto_event_selected\",\"phase\":\"attempt\",\"window\":\"[SCOPE.GetFlagName('eu5_evt_window')]\",\"target\":\"event\",\"event_key\":\"[SCOPE.GetFlagName('eu5_evt_key')]\",\"date\":\"[GetDateString]\"}@@EU5_TITLE:[GetVariableSystem.Get(Concatenate('eu5_api_auto_title_', SCOPE.GetFlagName('eu5_evt_key')))]" }
+	}
+}
+
+# Read-only popup notifications, independent of eu5_api_auto_event.
+# Keep options as CSV because test_log treats brackets as localization commands.
+eu5_api_log_dialog_standard = {
+	scope = country
+	saved_scopes = { eu5_evt_key }
+	effect = {
+		test_log = { name = eu5_api text = "@@EU5API_EVT:{\"event\":\"dialog_opened\",\"window\":\"standard\",\"target\":\"event\",\"event_key\":\"[SCOPE.GetFlagName('eu5_evt_key')]\",\"options\":\"default\",\"date\":\"[GetDateString]\",\"year\":[GetCurrentYear]}@@EU5_TITLE:[GetVariableSystem.Get(Concatenate('eu5_api_popup_title_standard_', SCOPE.GetFlagName('eu5_evt_key')))]" }
+	}
+}
+
+eu5_api_log_dialog_expedition = {
+	scope = country
+	saved_scopes = { eu5_evt_key }
+	effect = {
+		test_log = { name = eu5_api text = "@@EU5API_EVT:{\"event\":\"dialog_opened\",\"window\":\"expedition\",\"target\":\"event\",\"event_key\":\"[SCOPE.GetFlagName('eu5_evt_key')]\",\"options\":\"default\",\"date\":\"[GetDateString]\",\"year\":[GetCurrentYear]}@@EU5_TITLE:[GetVariableSystem.Get(Concatenate('eu5_api_popup_title_expedition_', SCOPE.GetFlagName('eu5_evt_key')))]" }
+	}
+}
+
+eu5_api_log_dialog_age = {
+	scope = country
+	saved_scopes = { eu5_evt_key }
+	effect = {
+		test_log = { name = eu5_api text = "@@EU5API_EVT:{\"event\":\"dialog_opened\",\"window\":\"age\",\"target\":\"event\",\"event_key\":\"[SCOPE.GetFlagName('eu5_evt_key')]\",\"options\":\"default,adm,dip,mil\",\"date\":\"[GetDateString]\",\"year\":[GetCurrentYear]}@@EU5_TITLE:[GetVariableSystem.Get(Concatenate('eu5_api_popup_title_age_', SCOPE.GetFlagName('eu5_evt_key')))]" }
+	}
+}
+
+eu5_api_log_dialog_omen = {
+	scope = country
+	saved_scopes = { eu5_evt_key }
+	effect = {
+		test_log = { name = eu5_api text = "@@EU5API_EVT:{\"event\":\"dialog_opened\",\"window\":\"omen\",\"target\":\"event\",\"event_key\":\"[SCOPE.GetFlagName('eu5_evt_key')]\",\"options\":\"default\",\"date\":\"[GetDateString]\",\"year\":[GetCurrentYear]}@@EU5_TITLE:[GetVariableSystem.Get(Concatenate('eu5_api_popup_title_omen_', SCOPE.GetFlagName('eu5_evt_key')))]" }
+	}
+}
+
+eu5_api_log_dialog_message = {
+	scope = country
+	effect = {
+		test_log = { name = eu5_api text = "@@EU5API_EVT:{\"event\":\"dialog_opened\",\"window\":\"message\",\"target\":\"message\",\"options\":\"accept\",\"date\":\"[GetDateString]\",\"year\":[GetCurrentYear]}@@EU5_TITLE:[GetVariableSystem.Get('eu5_api_popup_title')]" }
+	}
+}
+
+eu5_api_log_dialog_battle = {
+	scope = country
+	effect = {
+		test_log = { name = eu5_api text = "@@EU5API_EVT:{\"event\":\"dialog_opened\",\"window\":\"battle\",\"target\":\"message\",\"options\":\"accept\",\"date\":\"[GetDateString]\",\"year\":[GetCurrentYear]}@@EU5_TITLE:[GetVariableSystem.Get('eu5_api_popup_title')]" }
 	}
 }

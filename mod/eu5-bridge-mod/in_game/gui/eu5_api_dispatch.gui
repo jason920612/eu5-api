@@ -39,9 +39,11 @@ types Eu5ApiDispatchTypes
 
 			state = {
 				name = eu5_api_auto_resume_watch
-				trigger_when = "[And(And(GetGlobalVariable('eu5_api_auto_event').IsSet, Not(Or(GetGlobalVariable('eu5_api_want_pause').IsSet, GetGlobalVariable('eu5_api_want_save').IsSet))), And(IsGamePaused, Not(IsShowingDialog)))]"
+				# OnPause toggles the player's pause flag. A popup may release its own
+				# pause before an animation ends, so act only at the checked instant.
+				trigger_when = "[And(And(GetGlobalVariable('eu5_api_auto_event').IsSet, Not(Or(Or(GetGlobalVariable('eu5_api_want_pause').IsSet, GetGlobalVariable('eu5_api_want_unpause').IsSet), GetGlobalVariable('eu5_api_want_save').IsSet))), And(And(IsGamePaused, IsGamePausedByPlayer), Not(Or(IsGamePausedByGame, IsShowingDialog))))]"
 				duration = 0.35
-				on_finish = "[OnPause]"
+				on_start = "[OnPause]"
 				next = eu5_api_auto_resume_cooldown
 			}
 
@@ -173,13 +175,62 @@ types Eu5ApiDispatchTypes
 			on_finish = "[GetScriptedGui('eu5_api_ack_view').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
 		}
 
-		# Save snapshot to fixed slot (Rust renames to requested filename after ACK)
-		state = {
-			name = eu5_api_do_save
-			trigger_when = "[GetGlobalVariable('eu5_api_want_save').IsSet]"
-			duration = 0.05
-			on_start = "[ExecuteConsoleCommand('save eu5_api_snapshot')]"
-			on_finish = "[GetScriptedGui('eu5_api_ack_save').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+		# Keep the save phase in the GUI, never in the saved campaign. Legacy
+		# checkpoints may already have want_save set when the topbar is created.
+		widget = {
+			name = "eu5_api_save_slot"
+			size = { 0 0 }
+			alwaystransparent = yes
+			visible = yes
+
+			state = {
+				name = eu5_api_save_init
+				trigger_on_create = yes
+				duration = 0.1
+				on_start = "[GetVariableSystem.Set('eu5_api_save_phase', 'boot')]"
+				on_finish = "[GetScriptedGui('eu5_api_reset_stale_save').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+			}
+
+			# Arm only after observing a clear flag, before the first 1s poll.
+			state = {
+				name = eu5_api_save_ready
+				trigger_when = "[And(GetVariableSystem.HasValue('eu5_api_save_phase', 'boot'), Not(GetGlobalVariable('eu5_api_want_save').IsSet))]"
+				duration = 0.05
+				on_finish = "[GetVariableSystem.Set('eu5_api_save_phase', 'ready')]"
+			}
+
+			# Consume the request only when the triggering animation finishes.
+			# The next animation is independent of the old trigger condition.
+			state = {
+				name = eu5_api_do_save
+				trigger_when = "[And3(GetVariableSystem.HasValue('eu5_api_save_phase', 'ready'), GetGlobalVariable('eu5_api_want_save').IsSet, GetGlobalVariable('eu5_api_req_id').IsSet)]"
+				duration = 0.05
+				on_finish = "[GetScriptedGui('eu5_api_begin_save').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+				next = eu5_api_save_pending
+			}
+
+			state = {
+				name = eu5_api_save_pending
+				duration = 0.05
+				on_finish = "[GetVariableSystem.Set('eu5_api_save_phase', 'pending')]"
+			}
+
+			# Wait for the scripted effect to take effect, even on a slow frame.
+			# Hold req_id through the original save command and its ACK.
+			state = {
+				name = eu5_api_write_save
+				trigger_when = "[And3(GetVariableSystem.HasValue('eu5_api_save_phase', 'pending'), Not(GetGlobalVariable('eu5_api_want_save').IsSet), GetGlobalVariable('eu5_api_req_id').IsSet)]"
+				duration = 0.05
+				on_start = "[ExecuteConsoleCommand('save eu5_api_snapshot')]"
+				on_finish = "[GetScriptedGui('eu5_api_ack_save').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+				next = eu5_api_save_rearm
+			}
+
+			state = {
+				name = eu5_api_save_rearm
+				duration = 0.05
+				on_finish = "[GetVariableSystem.Set('eu5_api_save_phase', 'ready')]"
+			}
 		}
 
 		# Load snapshot from fixed slot (Rust copies requested save into slot before dispatch)

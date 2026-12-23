@@ -130,6 +130,7 @@ struct EngineDocsSearchParams {
         lobby_select_country,
         lobby_start,
         gui_exec,
+        dialog_rescan,
         dialog_select,
         peace_suggest_and_send,
         get_capabilities,
@@ -191,6 +192,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/lobby/select_country", post(lobby_select_country))
         .route("/api/v1/lobby/start", post(lobby_start))
         .route("/api/v1/gui/exec", post(gui_exec))
+        .route("/api/v1/dialog/rescan", post(dialog_rescan))
         .route("/api/v1/dialog/select", post(dialog_select))
         .route("/api/v1/peace/suggest_and_send", post(peace_suggest_and_send))
         .route("/api/v1/capabilities", get(get_capabilities))
@@ -676,12 +678,14 @@ fn is_eu5_process_running() -> bool {
     }
 }
 
-fn sanitize_save_stem(s: &str) -> String {
-    let stripped = s.strip_suffix(".eu5").unwrap_or(s);
-    stripped
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect()
+fn valid_identifier(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn checked_save_stem(save: &str) -> Option<&str> {
+    let stem = save.strip_suffix(".eu5").unwrap_or(save);
+    // Never turn an unsupported filename into a different, possibly existing save.
+    valid_identifier(stem).then_some(stem)
 }
 
 fn sanitize_tag(s: &str) -> String {
@@ -735,6 +739,7 @@ types Eu5ApiFrontendCmdTypes\n\
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct MenuLoadReq {
+    /// Existing save name, using ASCII letters, digits, underscores or hyphens, with optional .eu5.
     save: String,
 }
 
@@ -758,7 +763,9 @@ struct GuiExecReq {
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 struct DialogSelectReq {
+    /// Either event or message.
     target: String,
+    /// Events accept default, first (alias for default), or an option key. Messages require accept or decline.
     option: String,
 }
 
@@ -801,6 +808,44 @@ types Eu5ApiIngameCmdTypes
 }
 ";
 
+// All in-game GUI commands share one file, including the idle-only rescan.
+static INGAME_GUI_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn ingame_cmd_path(st: &AppState) -> Result<std::path::PathBuf, String> {
+    let dir = st.config.resolved_bridge_mod_dir().ok_or("bridge_mod_dir not resolved")?;
+    Ok(dir.join("in_game").join("gui").join("eu5_api_ingame_cmd.gui"))
+}
+
+pub(crate) async fn rescan_dialogs(st: &AppState) -> Result<Value, String> {
+    let _guard = INGAME_GUI_LOCK.lock().await;
+    let path = ingame_cmd_path(st)?;
+    let seq = chrono::Utc::now().timestamp_millis();
+    let body = IDLE_INGAME_CMD_GUI
+        .replace("eu5_api_event_cmd_idle", &format!("eu5_api_event_cmd_idle_{seq}"))
+        .replace("eu5_api_msg_cmd_idle", &format!("eu5_api_msg_cmd_idle_{seq}"));
+    // Leave the renamed widgets idle. Restoring the old names would trigger a second reload.
+    std::fs::write(path, body).map_err(|e| e.to_string())?;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    Ok(json!({
+        "ok": true,
+        "status": "rescan_requested",
+        "seq": seq,
+        "message": "Check /api/v1/events/recent for new dialog_opened events. This request cannot confirm that no dialogs are open."
+    }))
+}
+
+/// Ask open event and message windows to report again without selecting an option.
+#[utoipa::path(post, path = "/api/v1/dialog/rescan", responses(
+    (status = 200, description = "Rescan requested. Check /api/v1/events/recent for dialog_opened events."),
+    (status = 500, description = "Could not update the bridge widget file.")
+))]
+async fn dialog_rescan(State(st): State<AppState>) -> impl IntoResponse {
+    match rescan_dialogs(&st).await {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    }
+}
+
 pub(crate) async fn dispatch_ingame_gui_cmd(
     st: &AppState,
     slot_type: &str,
@@ -815,10 +860,8 @@ pub(crate) async fn dispatch_ingame_gui_cmd(
     if !valid_slots.contains(&slot_type) {
         return Err(format!("Unknown in-game GUI slot '{slot_type}'"));
     }
-    let Some(mod_dir) = st.config.resolved_bridge_mod_dir() else {
-        return Err("bridge_mod_dir not resolved".to_string());
-    };
-    let cmd_path = mod_dir.join("in_game").join("gui").join("eu5_api_ingame_cmd.gui");
+    let _guard = INGAME_GUI_LOCK.lock().await;
+    let cmd_path = ingame_cmd_path(st)?;
     if let Some(parent) = cmd_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -881,30 +924,34 @@ async fn gui_exec(State(st): State<AppState>, Json(req): Json<GuiExecReq>) -> im
     }
 }
 
-#[utoipa::path(post, path = "/api/v1/dialog/select", responses((status = 200)))]
+pub(crate) fn dialog_command(target: &str, option: &str) -> Result<(&'static str, String), &'static str> {
+    let option = option.trim();
+    let normalized = option.to_ascii_lowercase();
+    match (target.trim().to_ascii_lowercase().as_str(), normalized.as_str()) {
+        ("event", "default" | "first") => Ok(("eu5_api_event_cmd", "EventWindow.SelectDefaultOption".into())),
+        ("event", _) if option.split('.').all(valid_identifier) => {
+            let key = match normalized.as_str() {
+                "adm" | "dip" | "mil" => normalized.as_str(),
+                _ => option,
+            };
+            Ok(("eu5_api_event_cmd", format!("EventWindow.AccessOptionItemWithKey('{key}').Select")))
+        }
+        ("event", _) => Err("invalid event option key"),
+        ("message", "accept") => Ok(("eu5_api_msg_cmd", "MessagePopup.OnAccept".into())),
+        ("message", "decline") => Ok(("eu5_api_msg_cmd", "MessagePopup.OnDecline".into())),
+        ("message", _) => Err("message option must be 'accept' or 'decline'"),
+        _ => Err("target must be 'event' or 'message'"),
+    }
+}
+
+#[utoipa::path(post, path = "/api/v1/dialog/select", request_body = DialogSelectReq, responses((status = 200), (status = 400)))]
 async fn dialog_select(
     State(st): State<AppState>,
     Json(req): Json<DialogSelectReq>,
 ) -> impl IntoResponse {
-    let target = req.target.trim().to_ascii_lowercase();
-    let option = req.option.trim().to_ascii_lowercase();
-    let (slot, expr) = match (target.as_str(), option.as_str()) {
-        ("event", "default") => ("eu5_api_event_cmd", "EventWindow.SelectDefaultOption".to_string()),
-        ("event", "adm") => ("eu5_api_event_cmd", "EventWindow.AccessOptionItemWithKey('adm').Select".to_string()),
-        ("event", "dip") => ("eu5_api_event_cmd", "EventWindow.AccessOptionItemWithKey('dip').Select".to_string()),
-        ("event", "mil") => ("eu5_api_event_cmd", "EventWindow.AccessOptionItemWithKey('mil').Select".to_string()),
-        ("event", key) => (
-            "eu5_api_event_cmd",
-            format!("EventWindow.AccessOptionItemWithKey('{}').Select", sanitize_save_stem(key)),
-        ),
-        ("message", "decline") => ("eu5_api_msg_cmd", "MessagePopup.OnDecline".to_string()),
-        ("message", _) => ("eu5_api_msg_cmd", "MessagePopup.OnAccept".to_string()),
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "target must be 'event' or 'message'" })),
-            )
-        }
+    let (slot, expr) = match dialog_command(&req.target, &req.option) {
+        Ok(cmd) => cmd,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     };
     match dispatch_ingame_gui_cmd(&st, slot, &expr).await {
         Ok(v) => (StatusCode::OK, Json(v)),
@@ -957,7 +1004,7 @@ async fn get_capabilities(State(st): State<AppState>) -> Json<Value> {
             { "id": 10, "domain": "Peace Treaties", "endpoints": ["/api/v1/peace/suggest_and_send"], "actions": ["white_peace"] },
             { "id": 11, "domain": "Military, Levies & Automation", "actions": ["raise_all_levies", "set_automated_system(armybuilder|navybuilder|replacegenerals|replaceadmirals|privateers)"], "gui": "/api/v1/gui/exec" },
             { "id": 12, "domain": "Colonization & Exploration", "actions": ["create_colonial_charter", "abandon_colonial_charter", "set_automated_system(colonies|exploration)"] },
-            { "id": 13, "domain": "Events, Age Events, Expeditions, Omens & MessagePopups", "actions": ["set_auto_event"], "endpoints": ["/api/v1/dialog/select"] },
+            { "id": 13, "domain": "Events, Age Events, Expeditions, Omens & MessagePopups", "actions": ["set_auto_event"], "endpoints": ["/api/v1/dialog/rescan", "/api/v1/dialog/select"] },
             { "id": 14, "domain": "Universal Escape Hatches (All 1,662 Effects & 31,038 GUI Types)", "actions": ["run_effect", "gui_function"], "endpoints": ["/api/v1/gui/exec", "/api/v1/knowledge/engine-docs/search"] }
         ],
         "engine_counts": {
@@ -991,6 +1038,10 @@ async fn get_capabilities(State(st): State<AppState>) -> Json<Value> {
 
 #[utoipa::path(get, path = "/api/v1/game/status", responses((status = 200)))]
 async fn get_game_status(State(st): State<AppState>) -> Json<Value> {
+    Json(game_status(&st).await)
+}
+
+pub(crate) async fn game_status(st: &AppState) -> Value {
     let running = is_eu5_process_running();
     let mut err_lines = 0usize;
     let mut dbg_bytes = 0u64;
@@ -1011,7 +1062,7 @@ async fn get_game_status(State(st): State<AppState>) -> Json<Value> {
             .collect();
     }
     let overview = if running {
-        tokio::time::timeout(Duration::from_millis(1600), run_live_query(&st, "overview", None, None))
+        tokio::time::timeout(Duration::from_millis(1600), run_live_query(st, "overview", None, None))
             .await
             .ok()
             .and_then(|r| r.ok())
@@ -1025,14 +1076,14 @@ async fn get_game_status(State(st): State<AppState>) -> Json<Value> {
     } else {
         "frontend_or_loading"
     };
-    Json(json!({
+    json!({
         "eu5_running": running,
         "phase": phase,
         "error_log_lines": err_lines,
         "debug_log_bytes": dbg_bytes,
         "available_saves": saves,
         "overview": overview,
-    }))
+    })
 }
 
 #[utoipa::path(post, path = "/api/v1/game/launch", responses((status = 200)))]
@@ -1113,45 +1164,36 @@ async fn menu_load_latest(
     }
 }
 
-#[utoipa::path(post, path = "/api/v1/menu/load", responses((status = 200)))]
+#[utoipa::path(post, path = "/api/v1/menu/load", request_body = MenuLoadReq, responses((status = 200), (status = 400), (status = 404)))]
 async fn menu_load(State(st): State<AppState>, Json(req): Json<MenuLoadReq>) -> impl IntoResponse {
-    let Some(udir) = st.config.resolved_user_data_dir() else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "user_data_dir not resolved" })),
-        );
-    };
-    let stem = sanitize_save_stem(&req.save);
-    if stem.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid save name" })),
-        );
+    match load_menu_save(&st, &req.save).await {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err((code, e)) => (code, Json(json!({ "error": e }))),
     }
-    let src = udir.join("save games").join(format!("{stem}.eu5"));
-    if !src.exists() {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("Save '{stem}.eu5' not found") })),
-        );
-    }
-    let slot = udir.join("save games").join("eu5_api_load_slot.eu5");
-    if let Err(e) = std::fs::copy(&src, &slot) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Failed copying save to slot: {e}") })),
-        );
-    }
-    match dispatch_menu_cmd(&st, "ExecuteConsoleCommand('load eu5_api_load_slot')").await {
-        Ok(mut v) => {
-            if let Some(o) = v.as_object_mut() {
-                o.insert("save".to_string(), json!(format!("{stem}.eu5")));
-                o.insert("slot".to_string(), json!("eu5_api_load_slot.eu5"));
-            }
-            (StatusCode::OK, Json(v))
+}
+
+pub(crate) async fn load_menu_save(st: &AppState, save: &str) -> Result<Value, (StatusCode, String)> {
+    let stem = checked_save_stem(save).ok_or_else(|| {
+        (StatusCode::BAD_REQUEST, "invalid save name, expected [A-Za-z0-9_-]+ with optional .eu5".to_string())
+    })?;
+    let udir = st.config.resolved_user_data_dir().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "user_data_dir not resolved".to_string())
+    })?;
+    let filename = format!("{stem}.eu5");
+    let src = udir.join("save games").join(&filename);
+    match src.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+        Ok(_) => return Err((StatusCode::BAD_REQUEST, format!("Invalid or empty save '{filename}'"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err((StatusCode::NOT_FOUND, format!("Save '{filename}' not found")));
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
+    let expr = format!("ExecuteConsoleCommand('load {stem}')");
+    let mut response = dispatch_menu_cmd(st, &expr).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    response["save"] = json!(filename);
+    Ok(response)
 }
 
 #[utoipa::path(post, path = "/api/v1/menu/new_game", responses((status = 200)))]
@@ -1458,6 +1500,103 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn dialog_options_are_explicit_and_preserve_event_keys() {
+        for option in ["default", "FIRST"] {
+            let (slot, expr) = dialog_command("event", option).unwrap();
+            assert_eq!(slot, "eu5_api_event_cmd");
+            assert_eq!(expr, "EventWindow.SelectDefaultOption");
+        }
+        for key in ["adm", "dip", "mil", "flavor_FRA.1.a", "option-b", "join_war", "mercs", "gold", "coward"] {
+            assert_eq!(
+                dialog_command("event", key).unwrap().1,
+                format!("EventWindow.AccessOptionItemWithKey('{key}').Select")
+            );
+        }
+        assert_eq!(dialog_command("message", "accept").unwrap().1, "MessagePopup.OnAccept");
+        assert_eq!(dialog_command("message", "decline").unwrap().1, "MessagePopup.OnDecline");
+        for option in ["", "default", "first", "admit", "acceppt"] {
+            assert!(dialog_command("message", option).is_err());
+        }
+        for option in ["", "a b", "x;y", "a'b", ".."] {
+            assert!(dialog_command("event", option).is_err());
+        }
+        assert!(dialog_command("other", "accept").is_err());
+    }
+
+    fn isolated_tool_state(name: &str) -> (std::path::PathBuf, AppState) {
+        let tmp = std::env::temp_dir().join(format!(
+            "eu5_{name}_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir(&tmp).unwrap();
+        let st = AppState::bootstrap(AppConfig {
+            user_data_dir: Some(tmp.clone()),
+            install_dir: Some(tmp.clone()),
+            bridge_mod_dir: Some(tmp.join("mod")),
+            data_dir: tmp.join("data"),
+            ..AppConfig::default()
+        }, false).unwrap();
+        (tmp, st)
+    }
+
+    #[tokio::test]
+    async fn dialog_rescan_waits_for_dispatch_and_leaves_only_two_idle_names_changed() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let op = &spec["paths"]["/api/v1/dialog/rescan"]["post"];
+        assert!(op["responses"]["200"].is_object());
+        assert!(op.get("requestBody").is_none());
+
+        let (tmp, st) = isolated_tool_state("rescan");
+        // The command resets its file after a delay. Without serialization that
+        // reset would erase a simultaneous rescan and force a second GUI reload.
+        let (cmd, scan) = tokio::join!(
+            biased;
+            dispatch_ingame_gui_cmd(&st, "eu5_api_ingame_cmd", "TestOnly"),
+            rescan_dialogs(&st),
+        );
+        cmd.unwrap();
+        let result = scan.unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["status"], "rescan_requested");
+        let seq = result["seq"].as_i64().unwrap();
+        let text = fs::read_to_string(ingame_cmd_path(&st).unwrap()).unwrap();
+        for slot in ["event", "msg"] {
+            assert!(text.contains(&format!("eu5_api_{slot}_cmd_idle_{seq}")));
+        }
+        assert_eq!(text.replace(&format!("_{seq}"), ""), IDLE_INGAME_CMD_GUI);
+        drop(st);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn menu_load_uses_exact_name_and_preserves_existing_slot() {
+        let (tmp, st) = isolated_tool_state("menu");
+        let saves = tmp.join("save games");
+        fs::create_dir(&saves).unwrap();
+        let slot = saves.join("eu5_api_load_slot.eu5");
+        fs::write(&slot, b"existing slot").unwrap();
+        fs::write(saves.join("Test_1-2.eu5"), b"chosen save").unwrap();
+
+        assert_eq!(checked_save_stem("Test_1-2"), Some("Test_1-2"));
+        for bad in ["", ".eu5", "../Test_1-2", "Test _1-2", "Test_1-2.eu5.eu5", "x;y", "a'b"] {
+            assert_eq!(load_menu_save(&st, bad).await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(load_menu_save(&st, "missing").await.unwrap_err().0, StatusCode::NOT_FOUND);
+        let rpc = mcp::handle_rpc(&st, json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "eu5_menu_action", "arguments": { "op": "load", "save": "Test_1-2.eu5" } }
+        })).await.unwrap();
+        assert_eq!(rpc["result"]["isError"], false);
+        let result: Value = serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["dispatched"], "ExecuteConsoleCommand('load Test_1-2')");
+        assert_eq!(result["save"], "Test_1-2.eu5");
+        assert_eq!(fs::read(&slot).unwrap(), b"existing slot");
+        drop(st);
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     fn parse_ws_frame(raw: &[u8]) -> Option<(bool, u8, bool, Vec<u8>, usize)> {
         if raw.len() < 2 {

@@ -1,111 +1,97 @@
-# `eu5-api` — Pure-Rust Native Engine Bridge & Event-Driven Decision SDK for Europa Universalis V
+# eu5-api
 
-Zero computer-use. Zero screenshots. Zero mouse hijacking. Zero screen clutter.
+A local Rust API for **Europa Universalis V**. It indexes game definitions, formulas, localizations, GUI functions and save metadata. The companion mod adds live telemetry and commands. An optional Python reactor runs locally by default.
 
-`eu5-api` (SDK v5.2) dynamically reflects your local **Europa Universalis V** installation (`common/*`, `defines`, `modifier_type_definitions`, `script_values` formulas, `simp_chinese`/`english` localizations, `.gui` views/functions, `default.profile` hotkeys, and `script_docs`/`dump_data_types`) and pairs a unified Rust daemon with **non-destructive native `on_action` push events** and an optional **OpenRouter `google/gemini-decision-2` autonomous commander**:
+## Build and inspect
 
-- **REST API + OpenAPI 3.1** (`http://127.0.0.1:7555/docs`, `/api/v1/openapi.json`)
-- **WebSocket & SSE live event streams** (`/ws/events`, `/api/v1/stream`)
-- **MCP Server** (both `eu5-api mcp` over stdio and `POST /mcp` over HTTP)
-- **CLI** (`info`, `search`, `formula`, `saves`, `mod`)
-- **Zero-click Frontend & Lobby control** (`/api/v1/game/status`, `menu/*`, `lobby/*`)
-- **Non-destructive Native `on_action` Push Events** (`mod_templates/eu5_api_on_actions.txt`) — hooks 9 engine events (`monthly_country_pulse`, `on_war_declared`, `on_civil_war_start`, `on_civil_war_won`, `on_location_changed_owner`, `on_parliament_started`, `on_parliament_passed`, `on_colonial_charter_finished`, `on_ruler_death`) tailed in 25ms by `eu5-state` and pushed over SSE/WS
-- **Event-Driven Autonomous Commander + 20s Stall-Only Heartbeat** (`scripts/eu5_event_reactor.py`) with two-stage (`domestic_then_expand`) and `aggressive_state_building` modes, plus live steering via `data/agent_directive.json`
-- **Google Gemini Decision 2 Strategic Brain** (`scripts/eu5_gemini_brain.py`) using OpenRouter's dedicated Decisions API (`POST https://openrouter.ai/api/v1/decisions`, calibrated `choice`/`noul`/`score` outputs, fallback to `google/gemini-4-hydrogen`)
-- **Lightweight embedded Web Dashboard** (`http://127.0.0.1:7555/`)
-- **Invisible 0x0 Companion Mod template** (`mod/eu5-bridge-mod/`)
-
-## Workspace Crates
-
-- `eu5-core` — config auto-detection, event bus types, `L0`–`L3` policy model
-- `eu5-parser` — Clausewitz/Jomini PDXscript AST, localization parser, `.gui` & `input_profile` reflector, `SAV0300`/`SAV0303` save inspector, `script_docs`/`dump_data_types` importer
-- `eu5-knowledge` — 3-tier dynamic knowledge registry + `script_values` formula compiler & step-by-step evaluator
-- `eu5-state` — SQLite WAL snapshot/diff/event/action store + `notify` watcher tailing `save games/`, `game.log`, `debug.log`, and `eu5_api_sdk.log`
-- `eu5-bridge` — native Jomini action compiler + `L0`–`L3` policy engine & approval queue
-- `eu5-server` — unified `eu5-api` binary (REST, WS/SSE, MCP, CLI, embedded Web UI)
-
-## Quickstart
+Use PowerShell from the repository root with Rust and Cargo installed. The examples target Windows and Steam. The mod targets EU5 1.4.x. Local inference and the event audit use the Python 3.10+ standard library.
 
 ```powershell
-# Build & inspect local EU5 installation and reflection counts
-cargo run --release -- info
-
-# Evaluate a real EU5 formula step-by-step
-cargo run --release -- formula eval guild_max_level --var development=20 --var population=100 --scope location_rank=city
-
-# Run tests
-cargo test --workspace
-
-# Start the unified server
-cargo run --release -- serve --bind 127.0.0.1:7555
+cargo build --release --locked
+.\target\release\eu5-api.exe info
+.\target\release\eu5-api.exe saves list
+.\target\release\eu5-api.exe formula eval guild_max_level --var development=20 --var population=100 --scope location_rank=city
 ```
 
-### MCP Client Configuration (stdio)
+The Rust server detects Steam and Documents paths. Set `install_dir`, `user_data_dir`, `bridge_mod_dir` or `data_dir` in [eu5-api.toml](eu5-api.toml) to override them. For Python, set `EU5_USER_DATA_DIR` to the EU5 user folder and `EU5_AGENT_DATA_DIR` to the reactor output folder if they differ from the defaults. `EU5_API_BASE` selects the HTTP server.
 
-```json
-{
-  "mcpServers": {
-    "eu5-api": {
-      "command": "/path/to/eu5-api/target/release/eu5-api.exe",
-      "args": ["mcp"]
-    }
-  }
-}
-```
+## Connect a campaign
 
-## Live Bridge Setup
-
-1. Install the invisible bridge mod template:
-   ```powershell
-   .\target\release\eu5-api.exe mod install
-   ```
-2. Copy `mod_templates/eu5_api_on_actions.txt` into your bridge mod's `in_game/common/on_action/` directory (preserving UTF-8 BOM) to enable native engine push events.
-3. Launch EU5 with `-debug_mode -filewatcher` and enable **EU5 Native API Bridge** in your playset.
-4. Run `script_docs` and `dump_data_types` once in the EU5 console (or dispatch `dump_engine_docs`) so `eu5-api` reflects your engine's Effects, Triggers, Scopes, and GUI DataFunctions.
-5. Call `POST /api/v1/actions` with `{"domain":"script","kind":{"type":"bridge_ping"},"intent":"handshake"}` and verify `executed_acked`.
-
-## Autonomous Event-Driven Commander (Optional)
-
-Configure your OpenRouter key via environment variable (never commit keys):
+1. Close EU5 and run `.\target\release\eu5-api.exe mod install`. The installer writes the bridge mod, patched GUI copies and scripts in the EU5 user directory. It backs up an existing `playsets.json` once and registers the mod in the active playset. Verify **EU5 Native API Bridge** is enabled.
+2. Launch EU5 with `-debug_mode -filewatcher` and load a campaign. For engine documentation, run `script_docs` and `dump_data_types` in the game console before starting the server.
+3. Start the server in a dedicated terminal. Keep it bound to loopback. It exposes commands that can change the running game without authentication.
 
 ```powershell
-$env:OPENROUTER_API_KEY = "sk-or-v1-..."
-
-# Smoke-test the Google Gemini Decision 2 brain
-python scripts/eu5_gemini_brain.py --smoke-test
-
-# Start the event-driven Speed-5 commander with a 20s stall-only heartbeat
-python scripts/eu5_event_reactor.py `
-  --mode daemon `
-  --use-gemini `
-  --gemini-model google/gemini-decision-2 `
-  --brain-every-months 6 `
-  --heartbeat-sec 20 `
-  --save-every 10 `
-  --max-err-delta 60
-
-# Optional: wake cleanly on exact 10-year decade boundaries (zero extra HTTP calls)
-python scripts/wait_next_decade.py --target-year 1380 --timeout-sec 900
+.\target\release\eu5-api.exe serve --bind 127.0.0.1:7555
 ```
 
-Live steering is supported at runtime via `data/agent_directive.json` (gitignored):
+In a second terminal, check the server and the live bridge. A healthy API can still have no active campaign. Look for `phase = in_game` and the expected country in `overview`.
+
+```powershell
+$api = 'http://127.0.0.1:7555/api/v1'
+Invoke-RestMethod "$api/health"
+Invoke-RestMethod "$api/game/status"
+Invoke-RestMethod "$api/live/briefing?limit=10"
+```
+
+- [Dashboard](http://127.0.0.1:7555/) · [API docs](http://127.0.0.1:7555/docs) · [OpenAPI](http://127.0.0.1:7555/api/v1/openapi.json)
+- Use `GET /api/v1/stream` for SSE or `/ws/events` for WebSocket events. MCP clients can use `POST /mcp` or launch `eu5-api.exe mcp` over stdio.
+- The default `l1_approve` policy queues script actions, including `bridge_ping`. For `pending_approval`, review the action and use `POST /api/v1/actions/{id}/approve`. A successful bridge ping returns `executed_acked`.
+
+**Mod upgrades.** Rebuild and run `mod install` again after bridge changes. It installs the [15 native event hooks](mod_templates/eu5_api_on_actions.txt) automatically for a new installation, an empty placeholder or the original v5.2 hook file. If you customized that file, merge changes yourself. Back up other custom mod files before reinstalling. `mod uninstall` removes the configured bridge directory and restores the original playset backup when present, which can undo later playset edits.
+
+## Run the optional reactor
+
+For multi-country endurance tests, see the [seven-country campaign protocol](docs/campaigns.md). Its isolated batch runner collects native automation data and records local predictions without applying them. It runs separately from the normal reactor.
+
+**Use a separate campaign save first.** All reactor modes can change the game. They request speed 5, enable EU5 automation, and switch the server to `l3_full_auto` with high-risk confirmation disabled. On exit the reactor normally requests a pause and restores the API policy. In-game automation settings can persist. After a forced stop, check `GET /api/v1/policy` before continuing.
+
+This short local run stops after one monthly pulse or an earlier significant event. `--save-every 0` disables periodic checkpoints. `--no-native-setup` skips enabling the core game automation systems on startup. Existing settings, time control, directives and model decisions still apply.
+
+```powershell
+python scripts/eu5_event_reactor.py --brain local --mode watch --max-months 1 --save-every 0 --no-native-setup
+```
+
+For continuous play, run `python scripts/eu5_event_reactor.py --brain local --mode daemon`. Defaults include a decision on the first monthly pulse, every sixth pulse and on major events, a 20-second stall check, and checkpoints every 10 in-game years. Checkpoints use `eu5_<tag>_cp_<year>.eu5` and add an ID if the name is taken. The save directory must support hard links.
+
+| Mode | Behavior and cost |
+| --- | --- |
+| `--brain local` (default) | Uses [bundled weights](models/eu5_policy.json) with no API key or remote model charges. The model can adjust automated spending to protect cash reserves. Cabinet and societal changes remain suggestions unless `experimental_actions` is enabled. |
+| `--brain gemini` | Opts into OpenRouter. Set `OPENROUTER_API_KEY` or `OPENROUTER_KEY_FILE` privately. Proposing and selecting actions can incur separate charges and send campaign state, recent events and decisions to the provider. The standalone `eu5_gemini_brain.py --smoke-test` also makes live requests. |
+| `--brain off` | Skips model calls. Game automation, time control, directives and saves still run. Both `off` and `gemini` can auto-select event defaults and accept messages. |
+
+Review decisions in `data/ono_brain_decisions.jsonl`. The `cost` field is zero for local inference. Cloud costs use provider-reported usage and may be incomplete. Check your OpenRouter account for actual charges. See the [local model evaluation and retraining guide](docs/local-policy.md) for data requirements, baseline comparisons and limitations.
+
+**Dialogs.** Local mode requests a rescan at startup, pauses and exits with code 20 when it detects a dialog. Review `data/pending_dialog.json` and resolve the windows in the game before restarting. Standard and expedition events can report choice text. Unknown or repeated keys appear as `null`. A single `/api/v1/dialog/select` call can affect multiple windows of the same type. Titles and event keys help identify a window but do not target it individually.
+
+To check an existing window with auto-selection disabled, call `POST /api/v1/dialog/rescan` and inspect **new** `dialog_opened` events from `GET /api/v1/events/recent?limit=24`. A rescan can report the same window again. A dispatch receipt alone does not establish that an option took effect. Check the game state after any selection.
+
+**Player controls.** Edit `data/agent_directive.json` while the reactor runs. For example, use the following to disable automated war declarations and colonization. Set `pause` or `stop` to `true` to interrupt play. Clear both before restarting.
 
 ```json
-{
-  "pause": false,
-  "stop": false,
-  "focus": "aggressive_state_building",
-  "auto_colonize": true,
-  "auto_war": true,
-  "target_country": "GYO",
-  "save_now": "",
-  "custom_actions": []
-}
+{"pause": false, "stop": false, "auto_war": false, "auto_colonize": false, "experimental_actions": false}
 ```
 
-## Notes on Local Paths & Safety
+**Crash recovery.** Run `python scripts/eu5_crash_watchdog.py --brain local` in place of a standalone reactor for supervised play. It can start the API, close CrashReporter, relaunch EU5 via Steam and load a save. Add `--expected-tag FRA` with your own country tag to guard against resuming the wrong country. Check the actual save before relying on automatic recovery.
 
-- All game/log paths auto-detect from standard Steam/Documents locations and can be overridden via `eu5-api.toml` or `EU5_API_BASE`.
-- `OPENROUTER_API_KEY` (or `OPENROUTER_KEY_FILE` / gitignored `data/local_key_path.txt`) is loaded strictly at runtime and never logged.
-- Original user saves are never overwritten; automated checkpoints use the `eu5_<tag>_*` prefix.
-- The local-save binary inspection test in `crates/eu5-parser/src/save.rs` runs only if `EU5_SAMPLE_SAVE_PATH` is explicitly set.
+## Audit event delivery
+
+The mod reports monthly pulses, wars, revolts, changes of ownership, parliamentary outcomes, colonial charters, ruler deaths, bankruptcy and country formation. GUI dialog notifications are separate from the 15 native hooks.
+
+The read-only audit compares SDK logs and rotations, SQLite bridge events, `ono_event_log.jsonl` and `pending_dialog.json` by event name and in-game date. Adjust these paths if you changed the defaults.
+
+```powershell
+$logs = Join-Path $HOME 'Documents\Paradox Interactive\Europa Universalis V\logs'
+python scripts/audit_eu5_events.py --logs "$logs" --db .\data\eu5_state.db --agent-data .\data
+```
+
+Inspect `sources` for read or parse errors, then `by_event` for `sdk_without_api` and `api_without_reactor`. Log rotation, overlapping campaigns, periods without a subscriber and events the reactor does not persist can all affect counts. The audit prints counts without raw payloads. Local state, decision logs and pending dialogs may contain campaign details.
+
+## Tests
+
+```powershell
+cargo test --workspace --locked
+python -m unittest discover -s tests
+```
+
+The optional real-save parser test reads a local save only when `EU5_SAMPLE_SAVE_PATH` is set.

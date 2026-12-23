@@ -579,6 +579,18 @@ types BattleResults {
 
 window = {
 	name = "battle_result_message_popup"
+	widget = {
+		name = "eu5_api_dialog_battle"
+		size = { 0 0 }
+		alwaystransparent = yes
+		state = {
+			name = _show
+			trigger_on_create = yes
+			duration = 0
+			on_start = "[GetVariableSystem.Set('eu5_api_popup_title', MessagePopup.GetTitle)]"
+			on_start = "[GetScriptedGui('eu5_api_log_dialog_battle').Execute(GuiScope.SetRoot(GetPlayer.MakeScope).End)]"
+		}
+	}
 	eu5_api_msg_cmd = {}
 	state = {
 		name = eu5_api_auto_accept_battle_msg

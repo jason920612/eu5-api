@@ -1,0 +1,50 @@
+{
+  "years": 300,
+  "countries": [
+    {
+      "tag": "TEY",
+      "name": "泰帕納",
+      "group": "北美部落",
+      "capital": "teypana"
+    },
+    {
+      "tag": "FRA",
+      "name": "法國",
+      "group": "西歐大國",
+      "capital": "paris"
+    },
+    {
+      "tag": "KOR",
+      "name": "高麗",
+      "group": "東亞附庸",
+      "capital": "kaesong"
+    },
+    {
+      "tag": "ONO",
+      "name": "奧農達格加",
+      "group": "北美部落聯盟",
+      "capital": "tsikahiotsisto"
+    },
+    {
+      "tag": "ENG",
+      "successors": ["GBR"],
+      "name": "英格蘭",
+      "group": "西歐大國",
+      "capital": "london"
+    },
+    {
+      "tag": "JAP",
+      "aliases": ["ASK"],
+      "name": "日本",
+      "group": "東亞幕府",
+      "capital": "kyoto"
+    },
+    {
+      "tag": "CHI",
+      "aliases": ["YUA"],
+      "name": "元",
+      "group": "東亞帝國",
+      "capital": "dadu"
+    }
+  ]
+}

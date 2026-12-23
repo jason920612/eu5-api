@@ -1,4 +1,5 @@
-use crate::compiler::{compile_action, ActionRequest, CompiledPayload, IDLE_POLL_SCRIPT};
+use crate::compiler::{compile_action, ActionKind, ActionRequest, CompiledPayload, IDLE_POLL_SCRIPT};
+use crate::snapshot;
 use chrono::Utc;
 use eu5_core::{BusEvent, CoreError, DomainMode, PolicyConfig, Result};
 use eu5_knowledge::KnowledgeBase;
@@ -7,6 +8,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -34,6 +36,81 @@ pub struct PolicyEngine {
     ack_waiter: Arc<BridgeAckWaiter>,
     ack_timeout: std::time::Duration,
     dispatch_lock: tokio::sync::Mutex<()>,
+}
+
+// A caller's timeout can cancel dispatch while the bridge is still waiting
+// for an ACK. Drop this before releasing the dispatch mutex on every exit.
+struct PendingAck<'a> {
+    waiter: &'a BridgeAckWaiter,
+    key: &'a str,
+    poll: Option<PathBuf>,
+}
+
+impl Drop for PendingAck<'_> {
+    fn drop(&mut self) {
+        self.waiter.cancel(self.key);
+        if let Some(path) = &self.poll {
+            let _ = fs::write(path, IDLE_POLL_SCRIPT.as_bytes());
+        }
+    }
+}
+
+// The last debug_log in a RunEffect can ACK even when Jomini skipped an
+// unknown effect. Read only the error.log delta while holding dispatch_lock.
+struct EffectLog {
+    path: PathBuf,
+    offset: u64,
+    tail: Vec<u8>,
+}
+
+impl EffectLog {
+    fn capture(user_dir: &Path) -> Option<Self> {
+        let path = user_dir.join("logs/error.log");
+        let mut before = Self { path, offset: 0, tail: Vec::new() };
+        match fs::File::open(&before.path) {
+            Ok(mut f) => {
+                before.offset = f.metadata().ok()?.len();
+                before.tail.resize(before.offset.min(128) as usize, 0);
+                f.seek(SeekFrom::Start(before.offset - before.tail.len() as u64)).ok()?;
+                f.read_exact(&mut before.tail).ok()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        Some(before)
+    }
+
+    fn new_error(&self) -> Option<String> {
+        let mut f = fs::File::open(&self.path).ok()?;
+        let end = f.metadata().ok()?.len();
+        let mut start = 0;
+        // A reset log can already have grown past the old byte count.
+        if end >= self.offset {
+            let mut tail = vec![0; self.tail.len()];
+            f.seek(SeekFrom::Start(self.offset - tail.len() as u64)).ok()?;
+            f.read_exact(&mut tail).ok()?;
+            if tail == self.tail {
+                start = self.offset;
+            }
+        }
+        f.seek(SeekFrom::Start(start)).ok()?;
+        for raw in BufReader::new(f.take(end - start)).split(b'\n') {
+            let bytes = raw.ok()?;
+            let line = String::from_utf8_lossy(&bytes);
+            let lower = line.to_ascii_lowercase().replace('\\', "/");
+            let poll = lower.split(|c: char| {
+                !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.' | '/')
+            }).any(|s| s == "run/eu5_api_poll.txt" || s.ends_with("/run/eu5_api_poll.txt"));
+            let parse_error = [
+                "unknown effect", "unknown trigger", "invalid effect", "invalid trigger",
+                "unexpected token", "syntax error", "parse error", "error parsing", "failed to parse",
+            ].iter().any(|msg| lower.contains(msg));
+            if poll && parse_error {
+                return Some(line.trim().chars().take(512).collect());
+            }
+        }
+        None
+    }
 }
 
 impl PolicyEngine {
@@ -268,7 +345,7 @@ impl PolicyEngine {
         id: &str,
         domain_str: &str,
         req: &ActionRequest,
-        compiled: CompiledPayload,
+        mut compiled: CompiledPayload,
     ) -> Result<ActionResponse> {
         let _guard = self.dispatch_lock.lock().await;
         let now = Utc::now().to_rfc3339();
@@ -300,27 +377,31 @@ impl PolicyEngine {
             });
         }
 
-        // If LoadSnapshot, copy requested save into fixed load slot before dispatch (zero dynamic flags)
-        if let crate::compiler::ActionKind::LoadSnapshot { .. } = &req.kind {
-            if let (Some(ref udir), Some(ref snap)) = (&self.user_data_dir, &compiled.snapshot_name) {
-                let saves_dir = udir.join("save games");
-                let src = saves_dir.join(snap);
-                let slot = saves_dir.join("eu5_api_load_slot.eu5");
-                if src.exists() && src != slot {
-                    fs::copy(&src, &slot)?;
-                }
+        let save_dir = match (&req.kind, compiled.snapshot_name.as_deref()) {
+            (ActionKind::LoadSnapshot { .. }, Some(name)) => {
+                snapshot::stage_load(self.user_data_dir.as_deref(), name, id)?;
+                None
             }
-        }
+            (ActionKind::SaveSnapshot { .. }, Some(name)) => {
+                Some(snapshot::prepare_save(self.user_data_dir.as_deref(), name, id)?)
+            }
+            (ActionKind::LoadSnapshot { .. } | ActionKind::SaveSnapshot { .. }, None) => {
+                return Err(CoreError::Validation("Missing snapshot name".into()));
+            }
+            _ => None,
+        };
 
         // Register ACK waiter before writing bridge file
-        let ack_rx = if compiled.expects_ack {
-            Some(self.ack_waiter.register(compiled.ack_key.clone()))
-        } else {
-            None
-        };
+        let mut pending = compiled.expects_ack.then(|| PendingAck {
+            waiter: &self.ack_waiter,
+            key: &compiled.ack_key,
+            poll: None,
+        });
+        let ack_rx = pending.as_ref().map(|p| self.ack_waiter.register(p.key.into()));
 
         // Write idempotent poll script (UTF-8 BOM) for poll_script or visual+effect combos
         let poll_path = self.user_data_dir.as_ref().map(|u| u.join("run").join("eu5_api_poll.txt"));
+        let mut effect_log = None;
         if let (Some(ref dest), Some(ref script)) = (&poll_path, &compiled.run_script_content) {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
@@ -328,7 +409,13 @@ impl PolicyEngine {
             let tmp = dest.with_extension("txt.tmp");
             let bom_content = format!("\u{FEFF}{script}");
             fs::write(&tmp, bom_content.as_bytes())?;
+            if matches!(req.kind, ActionKind::RunEffect { .. }) {
+                effect_log = self.user_data_dir.as_deref().and_then(EffectLog::capture);
+            }
             fs::rename(&tmp, dest)?;
+            if let Some(p) = &mut pending {
+                p.poll = Some(dest.clone());
+            }
         }
 
         // Write hot-reload dispatch slot ONLY for GUI actions (keeps poll loop intact)
@@ -341,52 +428,38 @@ impl PolicyEngine {
             fs::rename(&tmp, &dest)?;
         }
 
-        let (status, msg, ack_payload) = if let Some(rx) = ack_rx {
-            let res = tokio::time::timeout(self.ack_timeout, rx).await;
-            // Always reset poll file to valid silent no-op after execution/timeout
-            if let Some(ref dest) = poll_path {
-                let _ = fs::write(dest, IDLE_POLL_SCRIPT.as_bytes());
-            }
+        let ack = match ack_rx {
+            Some(rx) => Some(tokio::time::timeout(self.ack_timeout, rx).await),
+            None => None,
+        };
+        drop(pending);
+        let (mut status, mut msg, mut ack_payload) = if let Some(res) = ack {
             match res {
+                Ok(Ok(payload)) if payload.get("ok") == Some(&JsonValue::Bool(false)) => (
+                    "execution_failed".to_string(),
+                    "EU5 bridge reported an unsuccessful action.".to_string(),
+                    Some(payload),
+                ),
                 Ok(Ok(mut payload)) => {
-                    // For SaveSnapshot, rename fixed slot eu5_api_snapshot.eu5 -> requested name after flush
-                    if let crate::compiler::ActionKind::SaveSnapshot { .. } = &req.kind {
-                        if let (Some(ref udir), Some(ref snap)) = (&self.user_data_dir, &compiled.snapshot_name) {
-                            let saves_dir = udir.join("save games");
-                            let slot = saves_dir.join("eu5_api_snapshot.eu5");
-                            let dest = saves_dir.join(snap);
-                            if slot != dest {
-                                let mut last_len: Option<u64> = None;
-                                for _ in 0..20 {
-                                    if let Ok(m) = fs::metadata(&slot) {
-                                        let sz = m.len();
-                                        if sz > 0 && last_len == Some(sz) {
-                                            break;
-                                        }
-                                        last_len = Some(sz);
-                                    }
-                                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                                }
-                                if slot.exists() {
-                                    if dest.exists() {
-                                        let _ = fs::remove_file(&dest);
-                                    }
-                                    let _ = fs::rename(&slot, &dest);
-                                    if let Some(obj) = payload.as_object_mut() {
-                                        obj.insert("name".to_string(), serde_json::json!(snap));
-                                    }
-                                }
+                    let mut status = "executed_acked";
+                    let mut message = "Dispatched to live EU5 bridge and received @@EU5API_ACK.".to_string();
+                    if let (Some(dir), Some(name)) = (save_dir, compiled.snapshot_name.as_deref()) {
+                        match snapshot::publish(&dir, name, id, self.ack_timeout).await {
+                            Ok(actual) => {
+                                payload["name"] = serde_json::json!(actual);
+                                compiled.snapshot_name = Some(actual);
+                            }
+                            Err(err) => {
+                                status = "snapshot_failed";
+                                message = err.to_string();
+                                payload["ok"] = JsonValue::Bool(false);
+                                payload["error"] = serde_json::json!(message);
                             }
                         }
                     }
-                    (
-                        "executed_acked".to_string(),
-                        "Dispatched to live EU5 bridge and received @@EU5API_ACK.".to_string(),
-                        Some(payload),
-                    )
+                    (status.to_string(), message, Some(payload))
                 }
                 _ => {
-                    self.ack_waiter.cancel(&compiled.ack_key);
                     (
                         "dispatched_no_ack".to_string(),
                         format!(
@@ -404,6 +477,21 @@ impl PolicyEngine {
                 None,
             )
         };
+
+        if let Some(log) = effect_log {
+            // debug.log and error.log are flushed independently.
+            if status == "executed_acked" {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            if let Some(error) = log.new_error() {
+                status = "execution_failed".into();
+                msg = format!("EU5 reported a run_effect script error: {error}");
+                if let Some(payload) = ack_payload.as_mut() {
+                    payload["ok"] = JsonValue::Bool(false);
+                    payload["error"] = JsonValue::String(error);
+                }
+            }
+        }
 
         let rec = ActionLogRecord {
             id: id.to_string(),
@@ -441,8 +529,97 @@ impl PolicyEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::ActionKind;
     use eu5_core::{ActionDomain, AutonomyLevel};
+
+    const POLL_ERROR: &str =
+        "[08:36:04][jomini_effect.cpp:557]: Unknown effect trigger_event at run/eu5_api_poll.txt:5";
+
+    #[test]
+    fn effect_log_reads_only_new_poll_diagnostics_across_truncation() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!("eu5_log_{}", Uuid::new_v4().simple()));
+        let path = tmp.join("logs/error.log");
+        let capture = || EffectLog::capture(&tmp).unwrap();
+        let missing = capture();
+        assert!(missing.new_error().is_none());
+        fs::create_dir_all(tmp.join("logs")).unwrap();
+        fs::write(&path, format!("{POLL_ERROR}\r\n")).unwrap();
+        assert_eq!(missing.new_error().as_deref(), Some(POLL_ERROR));
+        let before = capture();
+        assert!(before.new_error().is_none());
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "Unknown effect x at run/other.txt:1").unwrap();
+        writeln!(file, "Unknown trigger x at test_run/eu5_api_poll.txt:1").unwrap();
+        writeln!(file, "Unknown trigger x at run/eu5_api_poll.txt.old:1").unwrap();
+        writeln!(file, "Redundant command at run/eu5_api_poll.txt:2").unwrap();
+        assert!(before.new_error().is_none());
+        writeln!(file, "{POLL_ERROR}").unwrap();
+        drop(file);
+        assert_eq!(before.new_error().as_deref(), Some(POLL_ERROR));
+        let longer = capture();
+        fs::write(&path, r"Unexpected token at run\eu5_api_poll.txt:3").unwrap();
+        assert!(longer.new_error().unwrap().contains("Unexpected token"));
+        let shorter = capture();
+        fs::write(&path, POLL_ERROR).unwrap();
+        assert_eq!(shorter.new_error().as_deref(), Some(POLL_ERROR));
+        fs::remove_dir_all(tmp).unwrap();
+        assert!(shorter.new_error().is_none());
+    }
+
+    #[tokio::test]
+    async fn run_effect_parse_error_overrides_success_ack_and_action_log() {
+        let tmp = std::env::temp_dir().join(format!("eu5_effect_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(tmp.join("mod/.metadata")).unwrap();
+        fs::create_dir_all(tmp.join("logs")).unwrap();
+        fs::write(tmp.join("mod/.metadata/metadata.json"), "{}").unwrap();
+        let db = Arc::new(StateDb::open(&tmp).unwrap());
+        let waiter = Arc::new(BridgeAckWaiter::default());
+        let engine = PolicyEngine::new(
+            &tmp, Some(tmp.clone()), Some(tmp.join("mod")), db.clone(),
+            broadcast::channel(8).0, waiter.clone(),
+        );
+        let kb = KnowledgeBase::default();
+        for (script, expected) in [
+            ("trigger_event = { on_action = invalid }", "execution_failed"),
+            ("add_gold = 1", "executed_acked"),
+        ] {
+            let queued = engine.submit_action(ActionRequest {
+                domain: ActionDomain::Script,
+                kind: ActionKind::RunEffect {
+                    script: script.to_string(), visualize_view: None, visualize_params: None,
+                },
+                intent: "test".into(),
+                formula_refs: vec![],
+                expected_delta: None,
+                visualize: None,
+                dry_run: false,
+            }, &kb).await.unwrap();
+            let (result, ()) = tokio::join!(
+                biased;
+                engine.approve_action(&queued.id),
+                async {
+                    assert!(fs::read_to_string(tmp.join("run/eu5_api_poll.txt")).unwrap().contains(script));
+                    if script.starts_with("trigger_event") {
+                        fs::write(tmp.join("logs/error.log"), POLL_ERROR).unwrap();
+                    }
+                    waiter.complete(&queued.id, serde_json::json!({"ok": true, "req_id": queued.id}));
+                }
+            );
+            let response = result.unwrap();
+            assert_eq!(response.status, expected);
+            let payload = response.ack_payload.unwrap();
+            assert_eq!(payload["req_id"], queued.id);
+            assert_eq!(payload["ok"], expected == "executed_acked");
+            if expected == "execution_failed" {
+                assert!(response.message.contains(POLL_ERROR));
+                assert_eq!(payload["error"], POLL_ERROR);
+            }
+            assert_eq!(db.get_action(&queued.id).unwrap().unwrap().status, expected);
+        }
+        drop(engine);
+        drop(db);
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[tokio::test]
     async fn policy_engine_lifecycle_isolated_temp_dir() {
@@ -528,6 +705,7 @@ mod tests {
     fn spawn_mock_bridge_responder(
         poll_path: PathBuf,
         ack_waiter: Arc<BridgeAckWaiter>,
+        save_slot: Option<PathBuf>,
     ) -> (
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<Vec<String>>,
@@ -552,6 +730,11 @@ mod tests {
                                     if !id.is_empty() && id != last_id {
                                         last_id = id.clone();
                                         seen_scripts.push(txt.clone());
+                                        if txt.contains("eu5_api_want_save value = 1") {
+                                            if let Some(slot) = &save_slot {
+                                                fs::write(slot, format!("SAV0300ac478c930000000000000000\nmetadata={{ id={id} }}\n")).unwrap();
+                                            }
+                                        }
                                         let ack_id = if txt.contains("@@EU5API_ACK:") {
                                             id.clone()
                                         } else if let Some(sp) = txt.find("eu5_api_req_id value = ") {
@@ -616,7 +799,8 @@ mod tests {
         )
         .with_ack_timeout(std::time::Duration::from_millis(2000));
 
-        let (stop_tx, responder) = spawn_mock_bridge_responder(poll_path.clone(), waiter.clone());
+        let slot = user_data_dir.join("save games").join("eu5_api_snapshot.eu5");
+        let (stop_tx, responder) = spawn_mock_bridge_responder(poll_path.clone(), waiter.clone(), Some(slot.clone()));
 
         // 1. RunEffect with visualize_view via L1Approve -> pending_approval -> approve -> executed_acked (zero hot-reload!)
         let mut p1 = engine.get_policy();
@@ -754,6 +938,9 @@ mod tests {
             .unwrap();
         assert_eq!(save_res.status, "executed_acked");
         assert_eq!(save_res.compiled.snapshot_name.as_deref(), Some("evilrm.eu5"));
+        assert_eq!(save_res.ack_payload.unwrap()["name"], "evilrm.eu5");
+        assert!(!slot.exists());
+        assert!(slot.with_file_name("evilrm.eu5").is_file());
         assert!(!gui_path.exists());
 
         // 5. DumpEngineDocs (poll_var_gui)
@@ -817,6 +1004,117 @@ mod tests {
         assert!(timeout_res.ack_payload.is_none());
         assert_eq!(fs::read(&poll_path).unwrap(), IDLE_POLL_SCRIPT.as_bytes());
 
+        // A shorter caller timeout (e.g. game/status) must also reset the poll.
+        let live = ActionRequest {
+            domain: ActionDomain::Navigation,
+            kind: ActionKind::LiveQuery {
+                query_type: "overview".into(),
+                target: None,
+                limit: None,
+            },
+            intent: "cancelled query".into(),
+            formula_refs: vec![],
+            expected_delta: None,
+            visualize: Some(false),
+            dry_run: false,
+        };
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            engine.execute_read_only_live_query(live, &kb),
+        ).await;
+        assert!(cancelled.is_err());
+        assert_eq!(fs::read(&poll_path).unwrap(), IDLE_POLL_SCRIPT.as_bytes());
+
+        drop(engine);
+        drop(short_engine);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn preserves_existing_saves_and_never_acks_a_stale_slot() {
+        let tmp = std::env::temp_dir().join(format!("eu5_snapshot_{}", Uuid::new_v4().simple()));
+        let saves = tmp.join("save games");
+        let slot = saves.join("eu5_api_snapshot.eu5");
+        let poll = tmp.join("run/eu5_api_poll.txt");
+        fs::create_dir_all(&saves).unwrap();
+        fs::create_dir_all(tmp.join("mod/.metadata")).unwrap();
+        fs::write(tmp.join("mod/.metadata/metadata.json"), "{}").unwrap();
+        fs::write(&slot, "orphaned slot").unwrap();
+        let original = saves.join("eu5_test_cp_1400.eu5");
+        fs::write(&original, "player save").unwrap();
+        let db = Arc::new(StateDb::open(&tmp).unwrap());
+        let waiter = Arc::new(BridgeAckWaiter::default());
+        let engine = PolicyEngine::new(
+            &tmp, Some(tmp.clone()), Some(tmp.join("mod")),
+            db.clone(), broadcast::channel(8).0, waiter.clone(),
+        ).with_ack_timeout(std::time::Duration::from_millis(600));
+        engine.set_policy(PolicyConfig {
+            level: AutonomyLevel::L3FullAuto,
+            confirm_high_risk: false,
+            ..PolicyConfig::default()
+        }).unwrap();
+        let kb = KnowledgeBase::default();
+        let req = ActionRequest {
+            domain: ActionDomain::Script,
+            kind: ActionKind::SaveSnapshot { name: Some("eu5_test_cp_1400".into()) },
+            intent: "checkpoint".into(),
+            formula_refs: vec![],
+            expected_delta: None,
+            visualize: Some(false),
+            dry_run: false,
+        };
+
+        // An ACK without a new save cannot promote a stale slot to a checkpoint.
+        let (stop, mock) = spawn_mock_bridge_responder(poll.clone(), waiter.clone(), None);
+        let failed = engine.submit_action(req.clone(), &kb).await.unwrap();
+        assert_eq!(failed.status, "snapshot_failed");
+        assert_eq!(failed.ack_payload.unwrap()["ok"], false);
+        assert_eq!(db.get_action(&failed.id).unwrap().unwrap().status, "snapshot_failed");
+        let backup = saves.join(format!("eu5_api_snapshot.eu5.{}.bak", failed.id));
+        assert_eq!(fs::read_to_string(backup).unwrap(), "orphaned slot");
+        stop.send(()).unwrap();
+        mock.await.unwrap();
+
+        // Two more requests at the same checkpoint must leave all three saves intact.
+        let (stop, mock) = spawn_mock_bridge_responder(poll.clone(), waiter, Some(slot.clone()));
+        let mut checkpoints = Vec::new();
+        for _ in 0..2 {
+            let saved = engine.submit_action(req.clone(), &kb).await.unwrap();
+            assert_eq!(saved.status, "executed_acked");
+            let actual = format!("eu5_test_cp_1400_{}.eu5", saved.id);
+            assert_eq!(saved.compiled.snapshot_name.unwrap(), actual);
+            assert_eq!(saved.ack_payload.unwrap()["name"], actual);
+            assert!(!slot.exists());
+            checkpoints.push((saved.id, saves.join(actual)));
+        }
+        for (id, path) in checkpoints {
+            assert!(fs::read_to_string(path).unwrap().contains(&id));
+        }
+        assert_eq!(fs::read_to_string(original).unwrap(), "player save");
+
+        // A missing source must never dispatch a load of an older slot.
+        let load_slot = saves.join("eu5_api_load_slot.eu5");
+        fs::write(&load_slot, "old").unwrap();
+        let load = ActionRequest {
+            kind: ActionKind::LoadSnapshot { name: "missing".into() },
+            ..req.clone()
+        };
+        assert!(engine.submit_action(load, &kb).await.is_err());
+        assert_eq!(fs::read_to_string(&load_slot).unwrap(), "old");
+        assert_eq!(fs::read(&poll).unwrap(), IDLE_POLL_SCRIPT.as_bytes());
+        let load = ActionRequest {
+            kind: ActionKind::LoadSnapshot { name: "eu5_test_cp_1400.eu5".into() },
+            ..req
+        };
+        let staged = engine.submit_action(load, &kb).await.unwrap();
+        assert_eq!(staged.status, "executed_acked");
+        assert_eq!(fs::read_to_string(load_slot).unwrap(), "player save");
+        let backup = saves.join(format!("eu5_api_load_slot.eu5.{}.bak", staged.id));
+        assert_eq!(fs::read_to_string(backup).unwrap(), "old");
+        stop.send(()).unwrap();
+        assert_eq!(mock.await.unwrap().len(), 3);
+        drop(engine);
+        drop(db);
+        fs::remove_dir_all(tmp).unwrap();
     }
 }

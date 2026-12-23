@@ -14,28 +14,41 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .eu5_event_reactor import (
+        BASE, DATA_DIR, EU5_USER_DIR, EXIT_HALTED, ReactorHalt,
+        add_brain_options, is_game_over_overview, load_directive,
+    )
+else:
+    from eu5_event_reactor import (
+        BASE, DATA_DIR, EU5_USER_DIR, EXIT_HALTED, ReactorHalt,
+        add_brain_options, is_game_over_overview, load_directive,
+    )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = REPO_ROOT / "data"
 INCIDENTS_LOG = DATA_DIR / "crash_incidents.jsonl"
 REACTOR_LOG = DATA_DIR / "reactor_live.log"
-BRAIN_LOG = DATA_DIR / "ono_brain_decisions.jsonl"
+BRAIN_LOG = Path(os.environ.get("EU5_LOCAL_DECISION_LOG") or DATA_DIR / "ono_brain_decisions.jsonl")
 SERVER_EXE = REPO_ROOT / "target" / "release" / "eu5-api.exe"
 REACTOR_SCRIPT = REPO_ROOT / "scripts" / "eu5_event_reactor.py"
-EU5_USER_DIR = Path.home() / "Documents" / "Paradox Interactive" / "Europa Universalis V"
 EU5_LOGS_DIR = EU5_USER_DIR / "logs"
 EU5_CRASHES_DIR = EU5_USER_DIR / "crashes"
 EU5_SAVES_DIR = EU5_USER_DIR / "save games"
 
 
-def is_game_over_overview(ov: dict[str, Any]) -> bool:
-    tag = str(ov.get("tag") or "").strip()
-    locs = str(ov.get("owned_locations") or "").strip()
-    return bool(tag) and locs == "0"
+def automation_paused(proc_holder: dict[str, subprocess.Popen[Any] | None] | None = None) -> bool:
+    directive = load_directive()
+    if directive.get("stop"):
+        raise ReactorHalt("DIRECTIVE_STOP")
+    proc = (proc_holder or {}).get("reactor")
+    if proc is not None and proc.poll() == EXIT_HALTED:
+        raise ReactorHalt("Reactor requested a safety stop. See reactor_live.log.")
+    return bool(directive.get("pause"))
 
 
 def utc_now() -> str:
@@ -53,6 +66,8 @@ def http_json(
     body: dict[str, Any] | None = None,
     timeout: float = 12.0,
 ) -> tuple[int, dict[str, Any]]:
+    if method == "POST" and automation_paused():
+        return 0, {"error": "Paused by directive"}
     url = f"{api_base.rstrip('/')}{path}"
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if body is not None else {}
@@ -166,6 +181,12 @@ def ensure_api_server(api_base: str, proc_holder: dict[str, subprocess.Popen[Any
     sc, _ = http_json(api_base, "GET", "/api/v1/health", timeout=4.0)
     if sc == 200:
         return True
+    endpoint = urllib.parse.urlsplit(api_base)
+    if endpoint.scheme != "http" or endpoint.hostname not in ("127.0.0.1", "localhost", "::1"):
+        log("API unavailable. Automatic server startup only supports local HTTP.")
+        return False
+    host = "[::1]" if endpoint.hostname == "::1" else "127.0.0.1"
+    bind = f"{host}:{endpoint.port or 80}"
     if not SERVER_EXE.exists():
         log(f"API unreachable and binary missing: {SERVER_EXE}")
         return False
@@ -173,7 +194,7 @@ def ensure_api_server(api_base: str, proc_holder: dict[str, subprocess.Popen[Any
     if cur is None or cur.poll() is not None:
         log(f"API unreachable -> starting {SERVER_EXE.name}")
         proc_holder["server"] = subprocess.Popen(
-            [str(SERVER_EXE), "serve", "--bind", "127.0.0.1:7555"],
+            [str(SERVER_EXE), "serve", "--bind", bind],
             cwd=str(REPO_ROOT),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -194,13 +215,16 @@ def stop_reactor(proc_holder: dict[str, subprocess.Popen[Any] | None]) -> None:
     if p is not None and p.poll() is None:
         log(f"Stopping managed reactor pid={p.pid}")
         try:
+            # Closing the parent pipe allows cleanup (including policy restoration)
+            # on Windows, where terminate() otherwise bypasses Python finally blocks.
+            if p.stdin is not None:
+                p.stdin.close()
+            p.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            log("Reactor did not exit cleanly. Check the API policy before restarting.")
             p.terminate()
             p.wait(timeout=5)
-        except Exception:
-            try:
-                p.kill()
-            except Exception:
-                pass
+            raise ReactorHalt("Forced shutdown")
     proc_holder["reactor"] = None
 
 
@@ -208,21 +232,25 @@ def ensure_reactor(
     args: argparse.Namespace,
     proc_holder: dict[str, subprocess.Popen[Any] | None],
 ) -> None:
-    if args.no_manage_reactor:
+    if args.no_manage_reactor or automation_paused(proc_holder):
         return
     p = proc_holder.get("reactor")
-    if p is not None and p.poll() is None:
-        return
+    if p is not None:
+        code = p.poll()
+        if code is None:
+            return
+        if code == EXIT_HALTED:
+            raise ReactorHalt("Managed reactor halted")
+        if p.stdin is not None:
+            p.stdin.close()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    log_file = REACTOR_LOG.open("a", encoding="utf-8", errors="replace")
-    log_file.write(f"\n=== WATCHDOG SPAWN REACTOR {utc_now()} ===\n")
-    log_file.flush()
     cmd = [
         sys.executable,
         str(REACTOR_SCRIPT),
         "--mode",
         "daemon",
-        "--use-gemini",
+        "--brain",
+        args.brain,
         "--gemini-model",
         args.gemini_model,
         "--brain-every-months",
@@ -234,12 +262,15 @@ def ensure_reactor(
         "--max-err-delta",
         str(args.max_err_delta),
     ]
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(REPO_ROOT),
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-    )
+    env = dict(os.environ, EU5_API_BASE=args.api_base.rstrip("/"), EU5_MANAGED_REACTOR="1",
+               EU5_AGENT_DATA_DIR=str(DATA_DIR), EU5_USER_DATA_DIR=str(EU5_USER_DIR))
+    with REACTOR_LOG.open("a", encoding="utf-8", errors="replace") as log_file:
+        log_file.write(f"\n=== WATCHDOG SPAWN REACTOR {utc_now()} ===\n")
+        log_file.flush()
+        proc = subprocess.Popen(
+            cmd, cwd=str(REPO_ROOT), env=env, stdin=subprocess.PIPE,
+            stdout=log_file, stderr=subprocess.STDOUT,
+        )
     proc_holder["reactor"] = proc
     log(f"Spawned managed eu5_event_reactor.py pid={proc.pid} -> {REACTOR_LOG}")
 
@@ -249,6 +280,8 @@ def wait_for_main_menu(api_base: str, launch_ts: float, timeout_sec: float = 180
     eu5_seen_at: float | None = None
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
+        if automation_paused():
+            return False
         sc, st = http_json(api_base, "GET", "/api/v1/game/status", timeout=8.0)
         if sc == 200 and st.get("eu5_running"):
             if st.get("phase") == "in_game":
@@ -323,6 +356,8 @@ def attempt_resume_from_menu(
     want_tag = expected_tag.strip().upper()
     use_continue = continue_matches(load_match)
     for attempt in range(1, max_attempts + 1):
+        if automation_paused():
+            return False, "DIRECTIVE_PAUSE"
         sc_s, st = http_json(api_base, "GET", "/api/v1/game/status", timeout=10.0)
         if sc_s == 200 and st.get("phase") == "in_game":
             ov = st.get("overview") or {}
@@ -350,6 +385,21 @@ def attempt_resume_from_menu(
     return in_game, resumed_date
 
 
+def resume_session(args: argparse.Namespace, proc_holder: dict[str, subprocess.Popen[Any] | None]) -> None:
+    if automation_paused(proc_holder):
+        return
+    # Local sessions inspect the dialog and report it before requesting speed 5.
+    if args.brain != "local":
+        http_json(args.api_base, "POST", "/api/v1/dialog/select", {"target": "message", "option": "accept"}, timeout=8.0)
+        http_json(args.api_base, "POST", "/api/v1/dialog/select", {"target": "event", "option": "default"}, timeout=8.0)
+        http_json(
+            args.api_base, "POST", "/api/v1/actions",
+            {"domain": "time", "kind": {"type": "control_time", "pause": False, "speed": 5}, "intent": "Watchdog unpause"},
+            timeout=12.0,
+        )
+    ensure_reactor(args, proc_holder)
+
+
 def recover_from_crash(
     api_base: str,
     args: argparse.Namespace,
@@ -357,6 +407,8 @@ def recover_from_crash(
     expected_tag: str = "",
 ) -> tuple[bool, dict[str, Any]]:
     t0 = time.monotonic()
+    if automation_paused(proc_holder):
+        return False, {"recovery": "paused"}
     stop_reactor(proc_holder)
     killed_cr = kill_crash_reporter()
     if killed_cr:
@@ -373,6 +425,8 @@ def recover_from_crash(
     launch_ts = time.time()
     launched = False
     for launch_try in range(1, 4):
+        if automation_paused():
+            return False, {"recovery": "paused"}
         sc, lres = http_json(api_base, "POST", "/api/v1/game/launch", {}, timeout=15.0)
         log(f"Launch attempt {launch_try}/3 -> HTTP {sc} {lres}")
         if sc != 200 or not lres.get("ok"):
@@ -416,16 +470,7 @@ def recover_from_crash(
         append_incident(incident)
         return False, incident
 
-    http_json(api_base, "POST", "/api/v1/dialog/select", {"target": "message", "option": "accept"}, timeout=8.0)
-    http_json(api_base, "POST", "/api/v1/dialog/select", {"target": "event", "option": "first"}, timeout=8.0)
-    http_json(
-        api_base,
-        "POST",
-        "/api/v1/actions",
-        {"domain": "time", "kind": {"type": "control_time", "pause": False, "speed": 5}, "intent": "Watchdog post-crash unpause"},
-        timeout=12.0,
-    )
-    ensure_reactor(args, proc_holder)
+    resume_session(args, proc_holder)
 
     elapsed = round(time.monotonic() - t0, 1)
     incident["recovery"] = "recovered_in_game"
@@ -438,12 +483,12 @@ def recover_from_crash(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="EU5 Crash Watchdog & zero-click autosave recovery")
-    ap.add_argument("--api-base", default="http://127.0.0.1:7555")
+    ap.add_argument("--api-base", default=BASE)
     ap.add_argument("--check-interval", type=float, default=5.0)
     ap.add_argument("--max-restarts", type=int, default=3)
     ap.add_argument("--window-sec", type=float, default=900.0)
     ap.add_argument("--no-manage-reactor", action="store_true")
-    ap.add_argument("--gemini-model", default="google/gemini-decision-2")
+    add_brain_options(ap)
     ap.add_argument("--reactor-heartbeat", type=int, default=10)
     ap.add_argument("--brain-every-months", type=int, default=6)
     ap.add_argument("--save-every", type=int, default=10)
@@ -466,6 +511,9 @@ def main() -> int:
 
     try:
         while True:
+            if automation_paused(proc_holder):
+                time.sleep(args.check_interval)
+                continue
             if not ensure_api_server(args.api_base, proc_holder):
                 time.sleep(5.0)
                 continue
@@ -539,16 +587,7 @@ def main() -> int:
                         )
                         if ok_r:
                             menu_stuck_since = None
-                            http_json(args.api_base, "POST", "/api/v1/dialog/select", {"target": "message", "option": "accept"}, timeout=8.0)
-                            http_json(args.api_base, "POST", "/api/v1/dialog/select", {"target": "event", "option": "first"}, timeout=8.0)
-                            http_json(
-                                args.api_base,
-                                "POST",
-                                "/api/v1/actions",
-                                {"domain": "time", "kind": {"type": "control_time", "pause": False, "speed": 5}, "intent": "Watchdog menu auto-resume unpause"},
-                                timeout=12.0,
-                            )
-                            ensure_reactor(args, proc_holder)
+                            resume_session(args, proc_holder)
                             log(f"Menu auto-resume succeeded! date={rdate}")
                         else:
                             menu_stuck_since = time.monotonic()
@@ -576,8 +615,11 @@ def main() -> int:
             if not ok:
                 log("Recovery attempt failed; waiting 15s before retry")
                 time.sleep(15.0)
+    except ReactorHalt as exc:
+        log(f"Automation stopped: {exc}")
     except KeyboardInterrupt:
         log("Shutting down watchdog...")
+    finally:
         stop_reactor(proc_holder)
     return 0
 

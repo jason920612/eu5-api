@@ -41,7 +41,7 @@ BINARY_THRESHOLD = 0.50
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 LOCAL_KEY_POINTER = REPO_ROOT / "data" / "local_key_path.txt"
 DEFAULT_KEY_FILE = REPO_ROOT / "openrouter_key.txt"
-DECISION_LOG = REPO_ROOT / "data" / "ono_brain_decisions.jsonl"
+DECISION_LOG = pathlib.Path(os.getenv("EU5_AGENT_DATA_DIR", REPO_ROOT / "data")) / "ono_brain_decisions.jsonl"
 EU5_API_BASE = os.environ.get("EU5_API_BASE", "http://127.0.0.1:7555")
 
 _CATALOG_CACHE: dict[str, Any] | None = None
@@ -383,6 +383,15 @@ def _compact_state(context: dict[str, Any]) -> dict[str, Any]:
         enriched_neighbors.append(item)
     out = {
         "trigger_event": context.get("trigger_event"),
+        "recent_events": (context.get("recent_events") or [])[-12:],
+        "dialog": context.get("dialog"),
+        "pending_events": context.get("pending_events") or [],
+        "available_actions": context.get("available_actions") or [],
+        **{k: ov.get(k) for k in (
+            "is_showing_dialog", "is_paused", "is_paused_by_game", "is_paused_by_player",
+            "manpower", "max_manpower", "navy_size", "war_exhaustion", "inflation",
+            "prestige", "active_constructions", "active_disasters",
+        )},
         "directive": context.get("directive") or {},
         "context_summary": context.get("context_summary") or {},
         "previous_decisions_context": (context.get("previous_decisions_context") or [])[-6:],
@@ -745,6 +754,7 @@ def decide_with_gemini_decision(
     rec = {
         "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
         "date": state.get("date"),
+        "tag": state.get("tag"),
         "event": context.get("trigger_event"),
         "model": str(res.get("model") or model),
         "proposer_model": p_meta.get("proposer_model"),

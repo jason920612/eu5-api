@@ -174,3 +174,111 @@ eu5_api_evt_ruler_death = {
 		}
 	}
 }
+
+on_bankruptcy = {
+	on_actions = {
+		eu5_api_evt_bankruptcy
+	}
+}
+
+eu5_api_evt_bankruptcy = {
+	effect = {
+		if = {
+			limit = { is_human = yes }
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"bankruptcy\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}
+
+on_ending_war = {
+	on_actions = {
+		eu5_api_evt_war_ended
+	}
+}
+
+eu5_api_evt_war_ended = {
+	effect = {
+		if = {
+			limit = { is_human = yes }
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"war_ended\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}
+
+on_new_country_formed = {
+	on_actions = {
+		eu5_api_evt_country_formed
+	}
+}
+
+eu5_api_evt_country_formed = {
+	effect = {
+		if = {
+			limit = { is_human = yes }
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"country_formed\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}
+
+on_revolt_start = {
+	on_actions = {
+		eu5_api_evt_revolt_start
+	}
+}
+
+eu5_api_evt_revolt_start = {
+	effect = {
+		if = {
+			limit = { is_human = yes }
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"revolt_start\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}
+
+on_parliament_failed = {
+	on_actions = {
+		eu5_api_evt_parliament_failed
+	}
+}
+
+eu5_api_evt_parliament_failed = {
+	effect = {
+		if = {
+			limit = { is_human = yes }
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"parliament_failed\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}
+
+on_colonial_charter_failed = {
+	on_actions = {
+		eu5_api_evt_colonial_charter_failed
+	}
+}
+
+eu5_api_evt_colonial_charter_failed = {
+	effect = {
+		if = {
+			limit = { is_human = yes }
+			test_log = {
+				name = eu5_api
+				text = "@@EU5API_EVT:{\"event\":\"colonial_charter_failed\",\"date\":\"[GetDateString]\"}"
+			}
+		}
+	}
+}

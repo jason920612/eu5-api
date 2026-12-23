@@ -237,7 +237,7 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "op": { "type": "string", "enum": ["launch", "continue", "load", "new_game", "to_lobby", "select_country", "start_lobby", "quit"] },
-                    "save": { "type": "string" },
+                    "save": { "type": "string", "description": "Existing save name for load, using ASCII letters, digits, underscores or hyphens, with optional .eu5." },
                     "tag": { "type": "string" },
                     "auto_start": { "type": "boolean" }
                 },
@@ -259,8 +259,13 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "eu5_dialog_rescan",
+            "description": "Ask existing event and message windows to report again without choosing an option. Check eu5_recent_events for new dialog_opened records. Success does not confirm that no dialogs are open.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
             "name": "eu5_dialog_select",
-            "description": "Select an option on an open Event/Age/Expedition/Omen window or MessagePopup (target: event|message, option: default|adm|dip|mil|accept|decline).",
+            "description": "Select an option on an open window. For event use default, first (alias for default) or a key such as adm, dip or mil. For message use accept or decline.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -673,31 +678,7 @@ async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Value, S
                 "recent_events": recent_events
             }))
         }
-        "eu5_game_status" => {
-            let mut err_lines = 0usize;
-            let mut dbg_bytes = 0u64;
-            if let Some(udir) = state.config.resolved_user_data_dir() {
-                if let Ok(txt) = std::fs::read_to_string(udir.join("logs").join("error.log")) {
-                    err_lines = txt.lines().count();
-                }
-                if let Ok(meta) = std::fs::metadata(udir.join("logs").join("debug.log")) {
-                    dbg_bytes = meta.len();
-                }
-            }
-            let ov = tokio::time::timeout(
-                std::time::Duration::from_millis(1600),
-                crate::http::run_live_query(state, "overview", None, None),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.ok());
-            Ok(json!({
-                "phase": if ov.is_some() { "in_game" } else { "frontend_or_not_running" },
-                "error_log_lines": err_lines,
-                "debug_log_bytes": dbg_bytes,
-                "overview": ov
-            }))
-        }
+        "eu5_game_status" => Ok(crate::http::game_status(state).await),
         "eu5_menu_action" => {
             let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("");
             match op {
@@ -717,13 +698,8 @@ async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Value, S
                     Ok(r)
                 }
                 "load" => {
-                    let save = args.get("save").and_then(|v| v.as_str()).unwrap_or("");
-                    let stem: String = save.strip_suffix(".eu5").unwrap_or(save).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-                    let Some(udir) = state.config.resolved_user_data_dir() else { return Err("user_data_dir not resolved".to_string()); };
-                    let src = udir.join("save games").join(format!("{stem}.eu5"));
-                    let slot = udir.join("save games").join("eu5_api_load_slot.eu5");
-                    std::fs::copy(&src, &slot).map_err(|e| e.to_string())?;
-                    crate::http::dispatch_menu_cmd(state, "ExecuteConsoleCommand('load eu5_api_load_slot')").await
+                    let save = args.get("save").and_then(Value::as_str).ok_or("save required")?;
+                    crate::http::load_menu_save(state, save).await.map_err(|(_, e)| e)
                 }
                 "launch" => {
                     #[cfg(target_os = "windows")]
@@ -756,18 +732,11 @@ async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Value, S
             if expr.is_empty() { return Err("expression required".to_string()); }
             crate::http::dispatch_ingame_gui_cmd(state, "eu5_api_ingame_cmd", expr).await
         }
+        "eu5_dialog_rescan" => crate::http::rescan_dialogs(state).await,
         "eu5_dialog_select" => {
-            let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("event").to_ascii_lowercase();
-            let option = args.get("option").and_then(|v| v.as_str()).unwrap_or("default").to_ascii_lowercase();
-            let (slot, expr) = match (target.as_str(), option.as_str()) {
-                ("event", "default") => ("eu5_api_event_cmd", "EventWindow.SelectDefaultOption".to_string()),
-                ("event", "adm") => ("eu5_api_event_cmd", "EventWindow.AccessOptionItemWithKey('adm').Select".to_string()),
-                ("event", "dip") => ("eu5_api_event_cmd", "EventWindow.AccessOptionItemWithKey('dip').Select".to_string()),
-                ("event", "mil") => ("eu5_api_event_cmd", "EventWindow.AccessOptionItemWithKey('mil').Select".to_string()),
-                ("message", "decline") => ("eu5_api_msg_cmd", "MessagePopup.OnDecline".to_string()),
-                ("message", _) => ("eu5_api_msg_cmd", "MessagePopup.OnAccept".to_string()),
-                _ => return Err("target must be 'event' or 'message'".to_string()),
-            };
+            let target = args.get("target").and_then(Value::as_str).ok_or("target required")?;
+            let option = args.get("option").and_then(Value::as_str).ok_or("option required")?;
+            let (slot, expr) = crate::http::dialog_command(target, option)?;
             crate::http::dispatch_ingame_gui_cmd(state, slot, &expr).await
         }
         "eu5_save_live_snapshot" => {

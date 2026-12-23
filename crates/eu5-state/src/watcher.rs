@@ -15,6 +15,16 @@ use tokio::sync::{broadcast, oneshot};
 pub const BRIDGE_ACK_PREFIX: &str = "@@EU5API_ACK:";
 pub const BRIDGE_ROW_PREFIX: &str = "@@EU5API_ROW:";
 pub const BRIDGE_EVT_PREFIX: &str = "@@EU5API_EVT:";
+const EVENT_TITLE_PREFIX: &str = "@@EU5_TITLE:";
+const EVENT_CHOICE_PREFIX: &str = "@@EU5_CHOICE:";
+/// Shared with the generated GUI. A visible option can reuse a different
+/// event's key (e.g. castilian_civil_war.300 uses .200.join_war).
+pub const DIALOG_CHOICE_KEYS: &[&str] = &[
+    "a", "b", "c", "d", "e", "f", "g", "h", "close",
+    "join_war", "mercs", "gold", "coward",
+];
+const MAX_DIALOG_CHOICES: usize = 16;
+const MAX_CHOICE_CHARS: usize = 512;
 
 const MAX_ROWS_PER_REQUEST: usize = 1000;
 
@@ -132,47 +142,29 @@ pub fn spawn_watchers(
         );
     }
 
-    // Seed recent lines from game.log if DB has none yet (bounded tail read)
+    // Seed only complete lines. A line still being written at startup will be
+    // read by the same cursor on the next notification, even with a warm DB.
     let game_log_path = logs_dir.join("game.log");
-    let mut offsets: HashMap<PathBuf, u64> = HashMap::new();
-
-    if game_log_path.exists() {
-        if let Ok(existing) = db.recent_events(1) {
-            if existing.is_empty() {
-                if let Ok(meta) = fs::metadata(&game_log_path) {
-                    let seed_start = meta.len().saturating_sub(256 * 1024);
-                    if let Ok(mut f) = File::open(&game_log_path) {
-                        if f.seek(SeekFrom::Start(seed_start)).is_ok() {
-                            let mut buf = Vec::new();
-                            let _ = f.take(256 * 1024).read_to_end(&mut buf);
-                            let text = String::from_utf8_lossy(&buf);
-                            let tail: Vec<_> = text.lines().rev().take(30).collect();
-                            for line in tail.into_iter().rev() {
-                                if let Some((et, msg)) = classify_game_log(line) {
-                                    let _ = db.insert_live_event(
-                                        "game.log",
-                                        et,
-                                        &msg,
-                                        &serde_json::json!({ "raw": line }),
-                                    );
-                                }
-                            }
-                        }
-                    }
+    let mut game_log = GameLogCursor::default();
+    let seed = game_log.read_complete_lines(&game_log_path, 256 * 1024);
+    if let Ok(existing) = db.recent_events(1) {
+        if existing.is_empty() {
+            for line in seed.iter().skip(seed.len().saturating_sub(30)) {
+                if let Some((et, msg)) = classify_game_log(line) {
+                    let _ = db.insert_live_event(
+                        "game.log",
+                        et,
+                        &msg,
+                        &serde_json::json!({ "raw": line }),
+                    );
                 }
             }
-        }
-        if let Ok(m) = fs::metadata(&game_log_path) {
-            offsets.insert(game_log_path.clone(), m.len());
         }
     }
 
     // notify watcher handles ONLY *.eu5 save updates and game.log (never debug.log)
-    let offsets = Arc::new(Mutex::new(offsets));
-    let offsets_watcher = offsets.clone();
     let db_watcher = db.clone();
     let bus_watcher = bus.clone();
-    let game_log_watch = game_log_path.clone();
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(ev) = res else {
@@ -208,8 +200,8 @@ pub fn spawn_watchers(
                         )],
                     );
                 }
-            } else if path == game_log_watch {
-                let new_lines = tail_game_log_bounded(&path, &offsets_watcher);
+            } else if path == game_log_path {
+                let new_lines = game_log.read_complete_lines(&path, GAME_LOG_MAX_READ_BYTES);
                 for line in new_lines {
                     if let Some((et, msg)) = classify_game_log(&line) {
                         let _ = db_watcher.insert_live_event(
@@ -260,68 +252,202 @@ pub fn spawn_watchers(
     Some(watcher)
 }
 
+struct DebugLogCursor {
+    offset: u64,
+    created: Option<std::time::SystemTime>,
+    carry: Vec<u8>,
+}
+
+impl DebugLogCursor {
+    fn at_end(meta: Option<fs::Metadata>) -> Self {
+        Self {
+            offset: meta.as_ref().map_or(0, fs::Metadata::len),
+            created: meta.and_then(|m| m.created().ok()),
+            carry: Vec::with_capacity(DEBUG_MAX_CARRY_BYTES),
+        }
+    }
+
+    fn observe(&mut self, len: u64, created: Option<std::time::SystemTime>) {
+        let rotated = matches!((self.created, created), (Some(old), Some(new)) if old != new);
+        if len < self.offset || rotated {
+            self.offset = 0;
+            self.carry.clear();
+        }
+        // The server often starts before EU5 creates the SDK log. Remember
+        // that first file too, so a larger replacement starts at byte zero.
+        self.created = created;
+        if len - self.offset > DEBUG_MAX_LAG_BEFORE_SKIP {
+            self.offset = len.saturating_sub(DEBUG_SKIP_TAIL_WINDOW);
+            self.carry.clear();
+        }
+    }
+
+    fn drain<F>(
+        &mut self,
+        file: &mut File,
+        len: u64,
+        chunk: &mut [u8],
+        on_msg: &mut F,
+    ) -> std::io::Result<()>
+    where
+        F: FnMut(BridgeMsgKind, JsonValue),
+    {
+        file.seek(SeekFrom::Start(self.offset))?;
+        let end = len.min(self.offset.saturating_add(DEBUG_MAX_BYTES_PER_TICK));
+        while self.offset < end {
+            let size = ((end - self.offset) as usize).min(chunk.len());
+            let n = file.read(&mut chunk[..size])?;
+            if n == 0 {
+                break;
+            }
+            if self.offset == 0 && !self.carry.is_empty() && chunk[..n].starts_with(b"[TEST_NAME]") {
+                // The next file begins with its own record. A missing newline
+                // on the old one must not swallow the first fresh message.
+                inspect_debug_line(&self.carry, &mut *on_msg);
+                self.carry.clear();
+            }
+            self.offset += n as u64;
+            scan_debug_chunk(&chunk[..n], &mut self.carry, &mut *on_msg);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LogVersion {
+    len: u64,
+    created: Option<std::time::SystemTime>,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl From<&fs::Metadata> for LogVersion {
+    fn from(meta: &fs::Metadata) -> Self {
+        Self { len: meta.len(), created: meta.created().ok(), modified: meta.modified().ok() }
+    }
+}
+
+fn log_metadata(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn open_shared_log(path: &Path) -> std::io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Allow EU5 to write, rename or delete the file during this short read.
+        options.share_mode(0x1 | 0x2 | 0x4);
+    }
+    options.open(path)
+}
+
+struct DebugLogTailer {
+    cursor: DebugLogCursor,
+    archive: Option<PathBuf>,
+    seen_archive: Option<LogVersion>,
+}
+
+impl DebugLogTailer {
+    fn at_end(path: &Path) -> std::io::Result<Self> {
+        let archive = (path.file_name().is_some_and(|name| name == "eu5_api_sdk.log"))
+            .then(|| path.with_extension("1.log"));
+        // A server restart must not import archived events or old ACKs.
+        let seen_archive = match &archive {
+            Some(p) => log_metadata(p)?.as_ref().map(LogVersion::from),
+            None => None,
+        };
+        let cursor = DebugLogCursor::at_end(log_metadata(path)?);
+        if let Some(p) = &archive {
+            // Both baselines must describe the same generation, even if the
+            // server starts in the middle of a rename.
+            if log_metadata(p)?.as_ref().map(LogVersion::from) != seen_archive {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+        }
+        Ok(Self { cursor, archive, seen_archive })
+    }
+
+    fn poll<F>(&mut self, path: &Path, chunk: &mut [u8], mut on_msg: F) -> std::io::Result<()>
+    where
+        F: FnMut(BridgeMsgKind, JsonValue),
+    {
+        let active = log_metadata(path)?;
+        if let Some(archive) = &self.archive {
+            let version = log_metadata(archive)?.as_ref().map(LogVersion::from);
+            if let Some(version) = version.filter(|v| Some(*v) != self.seen_archive) {
+                // A single engine update can write some countries to the old
+                // SDK file, rename it, then put the rest and the ACK in the new
+                // file. Never reset the old offset until its suffix is consumed.
+                let mut file = open_shared_log(archive)?;
+                if LogVersion::from(&file.metadata()?) != version {
+                    return Ok(()); // Changed under us. Retry from the old offset.
+                }
+                // NTFS may give the renamed file the previous .1.log creation
+                // time (file tunnelling). The cursor already belongs to this
+                // generation, so only a truncation invalidates its offset.
+                self.cursor.observe(version.len, self.cursor.created);
+                self.cursor.drain(&mut file, version.len, chunk, &mut on_msg)?;
+                if self.cursor.offset == version.len {
+                    self.seen_archive = Some(version);
+                    self.cursor.offset = 0;
+                    self.cursor.created = None;
+                    // Preserve any partial UTF-8 or JSON record across rotation.
+                }
+                return Ok(());
+            }
+        }
+        let Some(meta) = active else {
+            // Between rename and creation, the only copy of unread SDK bytes
+            // may be in .1.log, which Windows can temporarily deny us access to.
+            if self.archive.is_none() {
+                self.cursor.observe(0, None);
+            }
+            return Ok(());
+        };
+        if meta.len() == self.cursor.offset && meta.created().ok() == self.cursor.created {
+            return Ok(());
+        }
+        let mut file = open_shared_log(path)?;
+        let meta = file.metadata()?;
+        if let Some(archive) = &self.archive {
+            // Check again after opening. If the name changed between stat and
+            // open, this handle may already point to the next generation.
+            let version = log_metadata(archive)?.as_ref().map(LogVersion::from);
+            if version.is_some() && version != self.seen_archive {
+                return Ok(());
+            }
+        }
+        self.cursor.observe(meta.len(), meta.created().ok());
+        self.cursor.drain(&mut file, meta.len(), chunk, &mut on_msg)
+    }
+}
+
 fn run_debug_log_tailer(
     path: PathBuf,
     db: Arc<StateDb>,
     bus: broadcast::Sender<BusEvent>,
     ack_waiter: Arc<BridgeAckWaiter>,
 ) {
-    let mut offset: u64 = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    let mut last_created: Option<std::time::SystemTime> =
-        fs::metadata(&path).and_then(|m| m.created()).ok();
+    let interval = std::time::Duration::from_millis(25);
+    let mut tailer = loop {
+        match DebugLogTailer::at_end(&path) {
+            Ok(tailer) => break tailer,
+            Err(_) => std::thread::sleep(interval),
+        }
+    };
     let mut chunk_buf = vec![0u8; DEBUG_CHUNK_BYTES];
-    let mut carry: Vec<u8> = Vec::with_capacity(DEBUG_MAX_CARRY_BYTES);
 
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(25));
-
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        let len = meta.len();
-        let created = meta.created().ok();
-        let rotated = match (last_created, created) {
-            (Some(prev), Some(curr)) => curr != prev,
-            _ => false,
-        };
-        if len < offset || rotated {
-            // Rotating file rolled over, log truncated, or EU5 restarted
-            offset = 0;
-            last_created = created;
-            carry.clear();
-        }
-        if len == offset {
-            continue;
-        }
-        if len - offset > DEBUG_MAX_LAG_BEFORE_SKIP {
-            // Avoid permanently falling behind floods
-            offset = len.saturating_sub(DEBUG_SKIP_TAIL_WINDOW);
-            carry.clear();
-        }
-
-        let Ok(mut f) = File::open(&path) else {
-            continue;
-        };
-        if f.seek(SeekFrom::Start(offset)).is_err() {
-            continue;
-        }
-
-        let mut read_this_tick: u64 = 0;
-        while read_this_tick < DEBUG_MAX_BYTES_PER_TICK {
-            let remaining = (DEBUG_MAX_BYTES_PER_TICK - read_this_tick) as usize;
-            let to_read = remaining.min(chunk_buf.len());
-            match f.read(&mut chunk_buf[..to_read]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    offset += n as u64;
-                    read_this_tick += n as u64;
-                    scan_debug_chunk(&chunk_buf[..n], &mut carry, |kind, json_val| {
-                        handle_bridge_message(kind, json_val, &db, &bus, &ack_waiter);
-                    });
-                }
-                Err(_) => break,
-            }
-        }
+        std::thread::sleep(interval);
+        // Transient sharing violations are retried with the same cursor.
+        let _ = tailer.poll(&path, &mut chunk_buf, |kind, json_val| {
+            handle_bridge_message(kind, json_val, &db, &bus, &ack_waiter);
+        });
     }
 }
 
@@ -383,6 +509,27 @@ fn handle_bridge_message(
     }
 }
 
+// Retain the newest bytes across reads, including a marker split between chunks.
+fn append_debug_tail(carry: &mut Vec<u8>, segment: &[u8]) {
+    let room = DEBUG_MAX_CARRY_BYTES - carry.len();
+    if segment.len() > room {
+        // Once a raw title starts, the JSON is already complete. Keep that
+        // header even if a malformed title spans many chunks.
+        if find_subslice(carry, EVENT_TITLE_PREFIX.as_bytes()).is_some()
+            || find_subslice(&segment[..room], EVENT_TITLE_PREFIX.as_bytes()).is_some()
+        {
+            carry.extend_from_slice(&segment[..room]);
+            return;
+        }
+    }
+    let tail = &segment[segment.len().saturating_sub(DEBUG_MAX_CARRY_BYTES)..];
+    let excess = (carry.len() + tail.len()).saturating_sub(DEBUG_MAX_CARRY_BYTES);
+    if excess > 0 {
+        carry.drain(..excess);
+    }
+    carry.extend_from_slice(tail);
+}
+
 /// Scans raw byte chunks line-by-line with zero String/Vec<String> allocations for non-matching lines.
 fn scan_debug_chunk<F>(chunk: &[u8], carry: &mut Vec<u8>, mut on_msg: F)
 where
@@ -395,10 +542,7 @@ where
         if carry.is_empty() {
             inspect_debug_line(segment, &mut on_msg);
         } else {
-            if carry.len() < DEBUG_MAX_CARRY_BYTES {
-                let take = segment.len().min(DEBUG_MAX_CARRY_BYTES - carry.len());
-                carry.extend_from_slice(&segment[..take]);
-            }
+            append_debug_tail(carry, segment);
             inspect_debug_line(carry, &mut on_msg);
             carry.clear();
         }
@@ -406,18 +550,7 @@ where
     }
 
     if start < chunk.len() {
-        let tail = &chunk[start..];
-        if carry.len() + tail.len() <= DEBUG_MAX_CARRY_BYTES {
-            carry.extend_from_slice(tail);
-        } else if tail.len() <= DEBUG_MAX_CARRY_BYTES {
-            carry.clear();
-            carry.extend_from_slice(tail);
-        } else {
-            // Line exceeds carry cap; keep only its tail to avoid unbounded growth
-            carry.clear();
-            let keep_from = tail.len() - DEBUG_MAX_CARRY_BYTES;
-            carry.extend_from_slice(&tail[keep_from..]);
-        }
+        append_debug_tail(carry, &chunk[start..]);
     }
 }
 
@@ -477,32 +610,94 @@ fn strip_test_log_and_pdx_markup(s: &str) -> String {
     out
 }
 
+// Choice labels are raw GUI strings, not JSON. Preserve their tooltips and
+// embedded pipes, but never infer a selectable key from the label itself.
+fn parse_dialog_choices<'a>(raw_title: &'a str, val: &mut JsonValue) -> &'a str {
+    if val["event"] != "dialog_opened"
+        || !matches!(val["window"].as_str(), Some("standard" | "expedition" | "omen"))
+        || val.get("target").is_some_and(|target| target != "event")
+    {
+        return raw_title;
+    }
+    let Some((title, choices)) = raw_title.split_once(EVENT_CHOICE_PREFIX) else {
+        return raw_title;
+    };
+    use self::DIALOG_CHOICE_KEYS as KEYS;
+    let mut counts = [0u8; KEYS.len()];
+    let mut rows = Vec::new();
+    for choice in choices.split(EVENT_CHOICE_PREFIX) {
+        let Some((key, text)) = choice.split_once('|') else { continue };
+        let index = KEYS.iter().position(|&allowed| allowed == key);
+        // Count even the rows beyond the display limit. A duplicate makes
+        // every occurrence ambiguous, including the first one.
+        if let Some(i) = index {
+            counts[i] = counts[i].saturating_add(1);
+        }
+        if rows.len() < MAX_DIALOG_CHOICES && !text.trim().is_empty() {
+            rows.push((index, text));
+        }
+    }
+    if rows.is_empty() {
+        return title;
+    }
+    let mut options: Vec<_> = val["options"].as_str().unwrap_or_default()
+        .split(',').map(str::trim).filter(|s| !s.is_empty())
+        .filter(|s| !KEYS.iter().enumerate().any(|(i, key)| key == s && counts[i] > 1))
+        .collect();
+    let mut parsed = Vec::with_capacity(rows.len());
+    for (index, text) in rows {
+        let key = index.filter(|&i| counts[i] == 1).map(|i| KEYS[i]);
+        if let Some(k) = key {
+            if !options.contains(&k) {
+                options.push(k);
+            }
+        }
+        let text: String = text.chars().take(MAX_CHOICE_CHARS).collect();
+        parsed.push(serde_json::json!({"key": key, "text": text}));
+    }
+    val["options"] = JsonValue::String(options.join(","));
+    val["choices"] = JsonValue::Array(parsed);
+    title
+}
+
 fn inspect_debug_line<F>(line: &[u8], on_msg: &mut F)
 where
     F: FnMut(BridgeMsgKind, JsonValue),
 {
-    if let Some(pos) = find_subslice(line, BRIDGE_ACK_PREFIX.as_bytes()) {
-        let rest = &line[pos + BRIDGE_ACK_PREFIX.len()..];
-        let s = String::from_utf8_lossy(rest);
-        let cleaned = strip_test_log_and_pdx_markup(&s);
-        if let Ok(val) = serde_json::from_str::<JsonValue>(&cleaned) {
-            on_msg(BridgeMsgKind::Ack, val);
+    // Only the first marker determines the record type. A raw title may
+    // itself contain quotes, braces or text resembling another message.
+    let Some(pos) = find_subslice(line, b"@@EU5API_") else { return };
+    let record = &line[pos..];
+    let (kind, rest) = if let Some(rest) = record.strip_prefix(BRIDGE_EVT_PREFIX.as_bytes()) {
+        (BridgeMsgKind::Evt, rest)
+    } else if let Some(rest) = record.strip_prefix(BRIDGE_ACK_PREFIX.as_bytes()) {
+        (BridgeMsgKind::Ack, rest)
+    } else if let Some(rest) = record.strip_prefix(BRIDGE_ROW_PREFIX.as_bytes()) {
+        (BridgeMsgKind::Row, rest)
+    } else {
+        return;
+    };
+    let raw = String::from_utf8_lossy(rest);
+    let body = raw.split_once("][DATE]").map_or(raw.trim_end_matches('\r'), |(body, _)| body);
+    // Separate the raw suffix before stripping Paradox markup from JSON.
+    let (json, title) = match body.split_once(EVENT_TITLE_PREFIX) {
+        Some((json, title)) if kind == BridgeMsgKind::Evt && json.trim_end().ends_with('}') => {
+            (json, Some(title))
         }
-    } else if let Some(pos) = find_subslice(line, BRIDGE_ROW_PREFIX.as_bytes()) {
-        let rest = &line[pos + BRIDGE_ROW_PREFIX.len()..];
-        let s = String::from_utf8_lossy(rest);
-        let cleaned = strip_test_log_and_pdx_markup(&s);
-        if let Ok(val) = serde_json::from_str::<JsonValue>(&cleaned) {
-            on_msg(BridgeMsgKind::Row, val);
-        }
-    } else if let Some(pos) = find_subslice(line, BRIDGE_EVT_PREFIX.as_bytes()) {
-        let rest = &line[pos + BRIDGE_EVT_PREFIX.len()..];
-        let s = String::from_utf8_lossy(rest);
-        let cleaned = strip_test_log_and_pdx_markup(&s);
-        if let Ok(val) = serde_json::from_str::<JsonValue>(&cleaned) {
-            on_msg(BridgeMsgKind::Evt, val);
+        _ => (body, None),
+    };
+    let cleaned = strip_test_log_and_pdx_markup(json);
+    let Ok(mut val) = serde_json::from_str::<JsonValue>(&cleaned) else { return };
+    if let Some(title) = title {
+        let title = strip_test_log_and_pdx_markup(parse_dialog_choices(title, &mut val));
+        let title = title.trim();
+        if !title.is_empty() {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("title".into(), JsonValue::String(title.chars().take(256).collect()));
+            }
         }
     }
+    on_msg(kind, val);
 }
 
 #[inline]
@@ -522,41 +717,54 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-fn tail_game_log_bounded(path: &Path, offsets: &Mutex<HashMap<PathBuf, u64>>) -> Vec<String> {
-    let Ok(meta) = fs::metadata(path) else {
-        return Vec::new();
-    };
-    let len = meta.len();
-    let start = {
-        let map = offsets.lock();
-        let prev = map.get(path).copied().unwrap_or(len);
-        if len < prev {
-            0
-        } else if len - prev > GAME_LOG_MAX_READ_BYTES {
-            len - GAME_LOG_MAX_READ_BYTES
-        } else {
-            prev
+#[derive(Default)]
+struct GameLogCursor {
+    offset: u64,
+    created: Option<std::time::SystemTime>,
+}
+
+impl GameLogCursor {
+    fn read_complete_lines(&mut self, path: &Path, limit: u64) -> Vec<String> {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    *self = Self::default();
+                }
+                return Vec::new();
+            }
+        };
+        let created = meta.created().ok();
+        let rotated = matches!((self.created, created), (Some(old), Some(new)) if old != new);
+        self.created = created;
+        if rotated || meta.len() < self.offset {
+            self.offset = 0;
         }
-    };
-    if len == start {
-        return Vec::new();
+        if meta.len() == self.offset {
+            return Vec::new();
+        }
+        // If the bound cuts into a line, skip its suffix. Include the preceding
+        // byte to preserve a line that starts exactly at the window boundary.
+        let skipped = meta.len() - self.offset > limit;
+        let start = if skipped { meta.len() - limit - 1 } else { self.offset };
+        let Ok(mut f) = File::open(path) else {
+            return Vec::new();
+        };
+        let mut buf = Vec::new();
+        if f.seek(SeekFrom::Start(start)).is_err()
+            || f.take(meta.len() - start).read_to_end(&mut buf).is_err()
+        {
+            return Vec::new();
+        }
+        // Notifications may split a UTF-8 character, a CRLF or a whole record.
+        // Leave the unfinished bytes on disk and re-read them on the next append.
+        let Some(last) = buf.iter().rposition(|&b| b == b'\n') else {
+            return Vec::new();
+        };
+        self.offset = start + last as u64 + 1;
+        let lines = String::from_utf8_lossy(&buf[..=last]);
+        lines.lines().skip(usize::from(skipped)).map(str::to_owned).collect()
     }
-    let Ok(mut f) = File::open(path) else {
-        return Vec::new();
-    };
-    if f.seek(SeekFrom::Start(start)).is_err() {
-        return Vec::new();
-    }
-    let mut buf = Vec::new();
-    if f.take(GAME_LOG_MAX_READ_BYTES).read_to_end(&mut buf).is_err() {
-        return Vec::new();
-    }
-    {
-        let mut map = offsets.lock();
-        map.insert(path.to_path_buf(), start + buf.len() as u64);
-    }
-    let text = String::from_utf8_lossy(&buf);
-    text.lines().map(|l| l.to_string()).collect()
 }
 
 fn classify_game_log(line: &str) -> Option<(&'static str, String)> {
@@ -570,6 +778,17 @@ fn classify_game_log(line: &str) -> Option<(&'static str, String)> {
         if rest.starts_with("WAR:") {
             return Some(("war", rest.trim().to_string()));
         }
+        // These are world notifications, not necessarily events for the player.
+        // Keep both starts and ends verbatim, including country and location names.
+        for (prefix, kind) in [
+            ("SITUATION:", "situation"),
+            ("DISASTER:", "disaster"),
+            ("COLONISATION:", "colonisation"),
+        ] {
+            if rest.strip_prefix(prefix).is_some_and(|text| !text.trim().is_empty()) {
+                return Some((kind, rest.trim().to_owned()));
+            }
+        }
     }
     None
 }
@@ -577,6 +796,328 @@ fn classify_game_log(line: &str) -> Option<(&'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_log_created_late_tracks_only_complete_utf8_lines() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("eu5-{}.log", uuid::Uuid::new_v4()));
+        let mut cursor = GameLogCursor::default();
+        assert!(cursor.read_complete_lines(&path, 256).is_empty());
+        let first = "[09:09:01][country.cpp:6354]: DISASTER: twilight_of_the_tsardom starts in BUL";
+        let next = "[09:09:00][situation_manager.cpp:384]: SITUATION: 南北朝时代 starts on 1337年5月1日";
+        let split = next.find('南').unwrap() + 1;
+        let mut file = File::create_new(&path).unwrap();
+        writeln!(file, "{first}").unwrap();
+        file.write_all(&next.as_bytes()[..split]).unwrap();
+        assert_eq!(cursor.read_complete_lines(&path, 256), [first]);
+        assert!(cursor.read_complete_lines(&path, 256).is_empty());
+        file.write_all(&next.as_bytes()[split..]).unwrap();
+        file.write_all(b"\r").unwrap();
+        assert!(cursor.read_complete_lines(&path, 256).is_empty());
+        file.write_all(b"\n").unwrap();
+        assert_eq!(cursor.read_complete_lines(&path, 256), [next]);
+        assert!(cursor.read_complete_lines(&path, 256).is_empty());
+        drop(file);
+        fs::write(&path, b"replacement\n").unwrap();
+        assert_eq!(cursor.read_complete_lines(&path, 256), ["replacement"]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn game_log_seed_skips_cut_prefix_and_preserves_unfinished_tail() {
+        let path = std::env::temp_dir().join(format!("eu5-{}.log", uuid::Uuid::new_v4()));
+        fs::write(&path, "舊的資料\ncomplete\npart").unwrap();
+        let mut cursor = GameLogCursor::default();
+        let limit = "complete\npart".len() as u64;
+        assert_eq!(cursor.read_complete_lines(&path, limit), ["complete"]);
+        let mut inside = GameLogCursor::default();
+        assert_eq!(inside.read_complete_lines(&path, limit + 2), ["complete"]);
+        assert_eq!(cursor.offset, "舊的資料\ncomplete\n".len() as u64);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn game_log_world_events_preserve_starts_and_ends() {
+        for (kind, message) in [
+            ("situation", "SITUATION: 南北朝时代 starts on 1337年5月1日"),
+            ("disaster", "DISASTER: twilight_of_the_tsardom starts in BUL"),
+            ("colonisation", "COLONISATION: 瑞典 starts colonising 萨塔昆塔"),
+            ("situation", "SITUATION: 南北朝时代 ends"),
+            ("situation", "SITUATION: 南北朝时代 ends on 1340年6月28日"),
+            ("disaster", "DISASTER: twilight_of_the_tsardom ends in BUL"),
+            ("colonisation", "COLONISATION: 瑞典 finishes colonising 萨塔昆塔"),
+        ] {
+            let line = format!("[09:08:56][x.cpp:366]: {message}");
+            assert_eq!(classify_game_log(&line), Some((kind, message.to_owned())));
+        }
+        assert!(classify_game_log("[09:08:56][x.cpp:1]: message about DISASTER: example").is_none());
+        assert!(classify_game_log("[09:08:56][x.cpp:1]: DISASTER: ").is_none());
+    }
+
+    #[test]
+    fn event_title_is_raw_text_after_json_and_optional() {
+        let mut seen = Vec::new();
+        let mut carry = Vec::new();
+        let event = r#"@@EU5API_EVT:{"event":"dialog_opened","event_key":"flavor.1","date":"1337"}"#;
+        for title in [
+            "@@EU5_TITLE:\x15TOOLTIP:TEST,1 \x15L; 議會「A」與 \"B\"\x15!\x15!",
+            "@@EU5_TITLE:@@EU5API_ACK:{not json",
+            "@@EU5_TITLE:\x15TOOLTIP:truncated",
+            "",
+            &format!("@@EU5_TITLE:{}", "國".repeat(6000)),
+        ] {
+            let line = format!("[CUSTOM_MESSAGE][{event}{title}][DATE][1337]\r\n");
+            for chunk in line.as_bytes().chunks(11) {
+                scan_debug_chunk(chunk, &mut carry, |kind, val| {
+                    assert_eq!(kind, BridgeMsgKind::Evt);
+                    assert_eq!(val["event_key"], "flavor.1");
+                    seen.push(val);
+                });
+            }
+        }
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[0]["title"], "議會「A」與 \"B\"");
+        assert_eq!(seen[1]["title"], "@@EU5API_ACK:{not json");
+        assert!(seen[2].get("title").is_none());
+        assert!(seen[3].get("title").is_none());
+        assert_eq!(seen[4]["title"], "國".repeat(256));
+    }
+
+    fn dialog_sample(window: &str, target: &str, suffix: &str) -> JsonValue {
+        let header = serde_json::json!({
+            "event": "dialog_opened", "target": target, "window": window, "options": "default"
+        });
+        let line = format!("[CUSTOM_MESSAGE][@@EU5API_EVT:{header}@@EU5_TITLE:{suffix}][DATE][1337]\r\n");
+        let mut carry = Vec::new();
+        let mut seen = Vec::new();
+        for chunk in line.as_bytes().chunks(7) {
+            scan_debug_chunk(chunk, &mut carry, |kind, val| {
+                assert_eq!(kind, BridgeMsgKind::Evt);
+                seen.push(val);
+            });
+        }
+        assert_eq!(seen.len(), 1);
+        seen.pop().unwrap()
+    }
+
+    #[test]
+    fn dialog_choices_preserve_visible_labels_and_only_expose_unique_keys() {
+        let label = "\x15TOOLTIP:GAME_CONCEPT,manpower \x15L; 人力 | \"Reserve\"\x15!\x15!";
+        let title = format!("Military Menu@@EU5_CHOICE:a|{label}@@EU5_CHOICE:unknown|其他@@EU5_CHOICE:close|Close Menu");
+        for window in ["standard", "expedition", "omen"] {
+            let val = dialog_sample(window, "event", &title);
+            assert_eq!(val["title"], "Military Menu");
+            assert_eq!(val["options"], "default,a,close");
+            assert_eq!(val["choices"], serde_json::json!([
+                {"key":"a","text":label}, {"key":null,"text":"其他"}, {"key":"close","text":"Close Menu"}
+            ]));
+        }
+        let val = dialog_sample("standard", "event", concat!(
+            "Test@@EU5_CHOICE:b|First@@EU5_CHOICE:i|Outside range@@EU5_CHOICE:b|Second",
+            "@@EU5_CHOICE:bad@@EU5_CHOICE:c|@@EU5_CHOICE:h|Last"
+        ));
+        assert_eq!(val["options"], "default,h");
+        assert_eq!(val["choices"], serde_json::json!([
+            {"key":null,"text":"First"}, {"key":null,"text":"Outside range"},
+            {"key":null,"text":"Second"}, {"key":"h","text":"Last"}
+        ]));
+    }
+
+    #[test]
+    fn castilian_intervention_options_use_live_suffixes_only() {
+        let val = dialog_sample("standard", "event", concat!(
+            "卡斯蒂利亚内战@@EU5_CHOICE:join_war|參戰@@EU5_CHOICE:mercs|志願軍",
+            "@@EU5_CHOICE:gold|資助@@EU5_CHOICE:coward|拒絕"
+        ));
+        assert_eq!(val["options"], "default,join_war,mercs,gold,coward");
+        assert_eq!(val["choices"][1]["key"], "mercs");
+        let val = dialog_sample("standard", "event", concat!(
+            "War@@EU5_CHOICE:gold|First@@EU5_CHOICE:gold|Second@@EU5_CHOICE:coward|No"
+        ));
+        assert_eq!(val["options"], "default,coward");
+        assert!(val["choices"][0]["key"].is_null());
+        assert!(val["choices"][1]["key"].is_null());
+    }
+
+    #[test]
+    fn dialog_choices_are_bounded_and_ignored_on_other_windows() {
+        let literal = "News@@EU5_CHOICE:a|literal";
+        for (window, target) in [
+            ("message", "message"), ("battle", "message"), ("age", "event"), ("standard", "message"),
+        ] {
+            let val = dialog_sample(window, target, literal);
+            assert_eq!(val["title"], literal);
+            assert_eq!(val["options"], "default");
+            assert!(val.get("choices").is_none());
+        }
+        let suffix = format!(
+            "Title@@EU5_CHOICE:a|{}{}@@EU5_CHOICE:a|Duplicate beyond limit",
+            "國".repeat(MAX_CHOICE_CHARS + 10),
+            "@@EU5_CHOICE:unknown|Other".repeat(MAX_DIALOG_CHOICES),
+        );
+        let val = dialog_sample("standard", "event", &suffix);
+        assert_eq!(val["choices"].as_array().unwrap().len(), MAX_DIALOG_CHOICES);
+        assert_eq!(val["choices"][0]["text"], "國".repeat(MAX_CHOICE_CHARS));
+        assert!(val["choices"][0]["key"].is_null());
+        assert_eq!(val["options"], "default");
+    }
+
+    #[test]
+    fn log_created_after_startup_rotates_even_when_new_log_is_larger() {
+        let mut cursor = DebugLogCursor::at_end(None);
+        let first = std::time::UNIX_EPOCH;
+        let next = first + std::time::Duration::from_secs(1);
+        cursor.observe(64, Some(first));
+        cursor.offset = 64;
+        cursor.carry.extend_from_slice(b"unfinished");
+        cursor.observe(80, Some(first));
+        assert_eq!(cursor.offset, 64);
+        assert_eq!(cursor.carry, b"unfinished");
+        cursor.observe(128, Some(next));
+        assert_eq!(cursor.offset, 0);
+        assert!(cursor.carry.is_empty());
+        cursor.offset = 128;
+        cursor.observe(32, Some(next));
+        assert_eq!(cursor.offset, 0);
+        // A missing file also resets the offset without creation-time support.
+        cursor.offset = 32;
+        cursor.observe(0, None);
+        cursor.observe(128, None);
+        assert_eq!(cursor.offset, 0);
+    }
+
+    struct TempSdkLog(PathBuf);
+
+    impl TempSdkLog {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("eu5-sdk-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
+            Self(dir.join("eu5_api_sdk.log"))
+        }
+    }
+
+    impl Drop for TempSdkLog {
+        fn drop(&mut self) {
+            for ext in ["log", "1.log", "2.log"] {
+                let _ = fs::remove_file(self.0.with_extension(ext));
+            }
+            let _ = fs::remove_dir(self.0.parent().unwrap());
+        }
+    }
+
+    fn sdk_country(tag: &str) -> String {
+        format!(
+            "[TEST_NAME][eu5_api][CUSTOM_MESSAGE][@@EU5API_EVT:{{\"event\":\"bench_country\",\"date\":\"1365年12月3日\",\"tag\":\"{tag}\"}}][DATE][1365]\r\n"
+        )
+    }
+
+    fn read_sdk(tailer: &mut DebugLogTailer, path: &Path) -> Vec<(BridgeMsgKind, String)> {
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            tailer.poll(path, &mut [0; 29], |kind, value| {
+                let key = if kind == BridgeMsgKind::Ack { "req_id" } else { "tag" };
+                seen.push((kind, value[key].as_str().unwrap().to_owned()));
+            }).unwrap();
+        }
+        seen
+    }
+
+    #[test]
+    fn sdk_rotation_drains_old_batch_before_new_countries_and_ack_once() {
+        use std::io::Write;
+        let tmp = TempSdkLog::new();
+        let path = &tmp.0;
+        let archive = path.with_extension("1.log");
+        fs::write(&archive, sdk_country("ARCHIVED")).unwrap();
+        fs::write(path, sdk_country("OLD")).unwrap();
+        let mut tailer = DebugLogTailer::at_end(path).unwrap();
+        // Reproduce the 1365-12-03 campaign batch written in one polling interval.
+        let tags = ["TEY", "FRA", "KOR", "ONO", "ENG", "ASK", "YUA"];
+        let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+        for tag in &tags[..4] {
+            writer.write_all(sdk_country(tag).as_bytes()).unwrap();
+        }
+        drop(writer);
+        fs::rename(&archive, path.with_extension("2.log")).unwrap();
+        fs::rename(path, &archive).unwrap();
+        let mut fresh = tags[4..].iter().map(|t| sdk_country(t)).collect::<String>();
+        fresh.push_str("[CUSTOM_MESSAGE][@@EU5API_ACK:{\"ok\":true,\"req_id\":\"abc\"}][DATE][1365]\r\n");
+        fs::write(path, fresh).unwrap();
+        let mut expected: Vec<_> = tags.iter().map(|t| (BridgeMsgKind::Evt, t.to_string())).collect();
+        expected.push((BridgeMsgKind::Ack, "abc".to_owned()));
+        assert_eq!(read_sdk(&mut tailer, path), expected);
+        let mut restarted = DebugLogTailer::at_end(path).unwrap();
+        assert!(read_sdk(&mut restarted, path).is_empty());
+    }
+
+    #[test]
+    fn sdk_rotation_preserves_new_record_after_unterminated_tail() {
+        let tmp = TempSdkLog::new();
+        let path = &tmp.0;
+        let mut tailer = DebugLogTailer::at_end(path).unwrap();
+        fs::write(path, sdk_country("KOR").trim_end()).unwrap();
+        fs::rename(path, path.with_extension("1.log")).unwrap();
+        fs::write(path, sdk_country("ONO")).unwrap();
+        assert_eq!(read_sdk(&mut tailer, path), [
+            (BridgeMsgKind::Evt, "KOR".to_owned()),
+            (BridgeMsgKind::Evt, "ONO".to_owned()),
+        ]);
+    }
+
+    #[test]
+    fn sdk_rotation_carries_partial_utf8_through_missing_active_file() {
+        let tmp = TempSdkLog::new();
+        let path = &tmp.0;
+        let mut tailer = DebugLogTailer::at_end(path).unwrap();
+        let row = sdk_country("TEY");
+        let split = row.find('年').unwrap() + 1;
+        fs::write(path, &row.as_bytes()[..split]).unwrap();
+        assert!(read_sdk(&mut tailer, path).is_empty());
+        fs::rename(path, path.with_extension("1.log")).unwrap();
+        assert!(read_sdk(&mut tailer, path).is_empty());
+        let mut fresh = row.as_bytes()[split..].to_vec();
+        fresh.extend_from_slice(sdk_country("FRA").as_bytes());
+        fs::write(path, fresh).unwrap();
+        assert_eq!(read_sdk(&mut tailer, path), [
+            (BridgeMsgKind::Evt, "TEY".to_owned()),
+            (BridgeMsgKind::Evt, "FRA".to_owned()),
+        ]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sdk_rotation_retries_locked_archive_before_active_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = TempSdkLog::new();
+        let path = &tmp.0;
+        let archive = path.with_extension("1.log");
+        let mut tailer = DebugLogTailer::at_end(path).unwrap();
+        fs::write(path, sdk_country("TEY")).unwrap();
+        let reader = open_shared_log(path).unwrap();
+        fs::rename(path, &archive).unwrap();
+        drop(reader);
+        fs::write(path, sdk_country("FRA")).unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&archive).unwrap();
+        assert!(tailer.poll(path, &mut [0; 32], |_, _| panic!("out of order")).is_err());
+        drop(lock);
+        assert_eq!(read_sdk(&mut tailer, path), [
+            (BridgeMsgKind::Evt, "TEY".to_owned()),
+            (BridgeMsgKind::Evt, "FRA".to_owned()),
+        ]);
+    }
+
+    #[test]
+    fn sdk_event_survives_split_marker_after_oversized_prefix() {
+        let mut carry = Vec::new();
+        let mut seen = Vec::new();
+        let first = format!("{}[CUSTOM_MESSAGE][@@EU5", "x".repeat(DEBUG_MAX_CARRY_BYTES));
+        for part in [first.as_str(), "API_EVT:{\"event\":\"monthly_pulse\"", "}][DATE][1337]\r\n"] {
+            scan_debug_chunk(part.as_bytes(), &mut carry, |kind, val| seen.push((kind, val)));
+            assert!(carry.len() <= DEBUG_MAX_CARRY_BYTES);
+        }
+        assert_eq!(seen, [(BridgeMsgKind::Evt, serde_json::json!({"event":"monthly_pulse"}))]);
+        assert!(carry.is_empty());
+    }
 
     #[test]
     fn scans_debug_chunks_across_boundaries_with_noise() {

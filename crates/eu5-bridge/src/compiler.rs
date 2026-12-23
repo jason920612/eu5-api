@@ -310,6 +310,14 @@ fn sanitize_ident(s: &str) -> String {
         .collect()
 }
 
+fn snapshot_stem(name: &str) -> String {
+    let stem = match name.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("eu5") => stem,
+        _ => name,
+    };
+    sanitize_ident(stem)
+}
+
 fn build_open_view_expr(view: &str, params: Option<&str>) -> String {
     let v = sanitize_single_quoted(view);
     match params {
@@ -787,7 +795,7 @@ pub fn compile_action(
             ack_key = format!("seq_{seq}");
             let safe = name
                 .as_deref()
-                .map(sanitize_ident)
+                .map(snapshot_stem)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "eu5_api_probe".to_string());
             let body = format!(
@@ -802,15 +810,14 @@ pub fn compile_action(
         ActionKind::LoadSnapshot { name } => {
             route = "poll_var_gui".to_string();
             ack_key = format!("seq_{seq}");
-            let safe = sanitize_ident(name);
-            let safe = if safe.is_empty() { "eu5_api_probe".to_string() } else { safe };
+            let safe = snapshot_stem(name);
             let body = format!(
                 "\tset_global_variable = {{ name = eu5_api_req_id value = {seq} }}\n\
 \tset_global_variable = {{ name = eu5_api_want_load value = 1 }}"
             );
             run_script = Some(wrap_idempotent_poll(req_id, &body));
             gui_exprs.push("ExecuteConsoleCommand('load eu5_api_load_slot')".to_string());
-            snapshot_name = Some(format!("{safe}.eu5"));
+            snapshot_name = (!safe.is_empty()).then(|| format!("{safe}.eu5"));
             expects_ack = true;
         }
         ActionKind::QueryLiveState {
